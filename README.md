@@ -63,12 +63,13 @@ cutlint presets preview uk-broadcast-1080p50 --out ./uk-preview.png
 
 ![cutlint UK broadcast preset preview](docs/images/preset-broadcast-demo.png)
 
-Five starter presets ship out of the box:
+Six starter presets ship out of the box:
 - `tiktok-9x16` — TikTok vertical UI masks + `-14 LUFS`
 - `instagram-reels-9x16` — Reels UI masks + 4:5 feed crop guide + `-14 LUFS`
 - `youtube-shorts-9x16` — Shorts UI masks + `-14 LUFS`
 - `youtube-16x9` — Widescreen controls/CC & info card zones + `-14 LUFS`
 - `uk-broadcast-1080p50` — 1080p50 CFR, EBU R128 `-23 LUFS` / `-1.0 dBTP`, EBU R95 action & title safe
+- `us-broadcast-1080p30` — 1080p29.97 CFR, ATSC A/85 (CALM Act) `-24 LUFS` / `-2.0 dBTP`, SMPTE ST 2046-1 action & title safe
 
 Want to add LinkedIn, X, or your studio's broadcast spec? Drop a 30-line YAML file in [`presets/`](presets/) — zero Python edits required. PRs that touch `presets/*.yaml` automatically validate and render a preview PNG. See [CONTRIBUTING.md](CONTRIBUTING.md).
 

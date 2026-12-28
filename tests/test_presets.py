@@ -14,6 +14,7 @@ EXPECTED_STARTER_PRESETS = {
     "youtube-shorts-9x16",
     "youtube-16x9",
     "uk-broadcast-1080p50",
+    "us-broadcast-1080p30",
 }
 
 
@@ -28,6 +29,16 @@ def test_uk_broadcast_spec_values() -> None:
     assert preset.video.fps == 50.0
     assert preset.audio.target_lufs == -23.0
     assert preset.audio.max_true_peak_dbtp == -1.0
+    zone_ids = {z.id for z in preset.zones}
+    assert {"action_safe", "title_safe"}.issubset(zone_ids)
+
+
+def test_us_broadcast_spec_values() -> None:
+    preset = load_preset("us-broadcast-1080p30")
+    assert preset.video.fps == 29.97
+    assert preset.audio.target_lufs == -24.0
+    assert preset.audio.lufs_tolerance == 2.0
+    assert preset.audio.max_true_peak_dbtp == -2.0
     zone_ids = {z.id for z in preset.zones}
     assert {"action_safe", "title_safe"}.issubset(zone_ids)
 
