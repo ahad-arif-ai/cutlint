@@ -220,3 +220,16 @@ def synthetic_videos(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path
         "no_audio": no_audio,
         "ref_png": ref_png,
     }
+
+
+@pytest.fixture(scope="module")
+def high_fps_clips(tmp_path_factory):
+    folder = tmp_path_factory.mktemp("native-fps")
+    red = Image.new("RGB", (320, 180), "red")
+    black = Image.new("RGB", red.size, "black")
+    ref = folder / "ref.png"
+    red.save(ref)
+    original = _encode_frames_to_mp4([red] * 180, folder / "original.mp4", fps=60, audio_mode="none")
+    frames = [red] * 60 + [black] * 60 + [red] * 60
+    edited = _encode_frames_to_mp4(frames, folder / "edited.mp4", fps=60, audio_mode="none")
+    return original, edited, ref

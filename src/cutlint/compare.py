@@ -12,6 +12,7 @@ from cutlint.ffmpeg import (
     compute_scaled_size,
     extract_frames_by_indices,
     format_timestamp,
+    source_frame,
     probe_video,
 )
 from cutlint.render.compare_strip import render_compare_strip
@@ -122,7 +123,7 @@ def run_compare(
         ts = round(fidx / sample_fps, 4)
         tc = format_timestamp(ts)
         m = CompareFrameMetric(
-            frame=fidx,
+            frame=source_frame(fidx, sample_fps, video.fps),
             timestamp_sec=ts,
             timestamp_tc=tc,
             color_similarity_pct=c_sim,

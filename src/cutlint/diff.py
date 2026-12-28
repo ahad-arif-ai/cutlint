@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageFilter
@@ -12,6 +12,7 @@ from cutlint.ffmpeg import (
     compute_scaled_size,
     extract_frames_by_indices,
     format_timestamp,
+    source_frame,
     iter_proxy_frames,
     probe_video,
 )
@@ -184,11 +185,6 @@ def _select_strip_frames(
                     "timestamp_tc": format_timestamp(seg.peak_sec),
                     "changed_pct": seg.peak_changed_pct,
                     "max_diff": seg.peak_max_diff,
-                    "range_label": (
-                        f"f{seg.start_frame}..f{seg.end_frame}"
-                        if seg.start_frame != seg.end_frame
-                        else f"f{seg.start_frame}"
-                    ),
                 }
             )
         return selected
@@ -205,11 +201,6 @@ def _select_strip_frames(
                 "timestamp_tc": format_timestamp(seg.peak_sec),
                 "changed_pct": seg.peak_changed_pct,
                 "max_diff": seg.peak_max_diff,
-                "range_label": (
-                    f"f{seg.start_frame}..f{seg.end_frame}"
-                    if seg.start_frame != seg.end_frame
-                    else f"f{seg.start_frame}"
-                ),
             }
         )
 
@@ -247,7 +238,6 @@ def _select_strip_frames(
                             "timestamp_tc": format_timestamp(cm.timestamp_sec),
                             "changed_pct": round(cm.changed_ratio * 100.0, 2),
                             "max_diff": cm.max_diff,
-                            "range_label": f"f{seg.start_frame}..f{seg.end_frame}",
                         }
                     )
 
@@ -320,6 +310,20 @@ def run_diff(
 
     # Extract crisp display-resolution frames for diff_strips.png
     disp_w, disp_h = compute_scaled_size(new_info.width, new_info.height, max_width=520, max_height=460)
+    # Diff labels refer to the new video. Keep scan indices for both FFmpeg reads.
+    def native(index: int) -> int:
+        return source_frame(index, sample_fps, new_info.fps)
+
+    segments = [
+        replace(seg, start_frame=native(seg.start_frame), end_frame=native(seg.end_frame),
+                peak_frame=native(seg.peak_frame))
+        for seg in segments
+    ]
+    ranges = {
+        seg.segment_id: (f"f{seg.start_frame}..f{seg.end_frame}" if seg.start_frame != seg.end_frame
+                         else f"f{seg.start_frame}")
+        for seg in segments
+    }
     frame_indices = [s["frame"] for s in selected]
     if not frame_indices and metrics:
         # No visual diff: still render a clean "No Visual Differences" confirmation card with midpoint frame
@@ -327,13 +331,15 @@ def run_diff(
         old_frames = extract_frames_by_indices(old_path, [mid_idx], sample_fps, disp_w, disp_h)
         new_frames = extract_frames_by_indices(new_path, [mid_idx], sample_fps, disp_w, disp_h)
         strip_rows = []
-        preview_pair = (old_frames.get(mid_idx), new_frames.get(mid_idx), mid_idx, mid_idx / sample_fps)
+        preview_pair = (old_frames.get(mid_idx), new_frames.get(mid_idx), native(mid_idx), mid_idx / sample_fps)
     else:
         old_frames = extract_frames_by_indices(old_path, frame_indices, sample_fps, disp_w, disp_h)
         new_frames = extract_frames_by_indices(new_path, frame_indices, sample_fps, disp_w, disp_h)
         strip_rows = []
         for item in selected:
             fidx = item["frame"]
+            item["frame"] = native(fidx)
+            item["range_label"] = ranges[item["segment_id"]]
             if fidx in old_frames and fidx in new_frames:
                 strip_rows.append(
                     {

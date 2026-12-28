@@ -443,6 +443,11 @@ def measure_audio_loudness(path: str | Path) -> LoudnessResult:
     )
 
 
+def source_frame(scan_index: int, sample_fps: float, source_fps: float) -> int:
+    """Map a sample time to the nearest zero-based frame on the source timeline."""
+    return round(scan_index / sample_fps * source_fps) if source_fps else scan_index
+
+
 def format_timestamp(seconds: float) -> str:
     """Format seconds as MM:SS.mmm or HH:MM:SS.mmm."""
     if seconds < 0:

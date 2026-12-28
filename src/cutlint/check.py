@@ -15,6 +15,7 @@ from cutlint.ffmpeg import (
     compute_scaled_size,
     extract_frames_by_indices,
     format_timestamp,
+    source_frame,
     iter_proxy_frames,
     measure_audio_loudness,
     probe_video,
@@ -514,9 +515,13 @@ def run_check(
     if cur_freeze_start is not None and frames_scanned > 0:
         freeze_runs.append((cur_freeze_start, frames_scanned - 1))
 
+    # Keep detection, extraction and badge lookups on the scan timeline.
+    def native(index: int) -> int:
+        return source_frame(index, sample_fps, video.fps)
+
     # Report black/blank flash findings
     if opening_blacks:
-        f_list = ", ".join(str(f) for f in opening_blacks)
+        f_list = ", ".join(str(native(f)) for f in opening_blacks)
         findings.append(
             CheckFinding(
                 code="OPENING_BLACK_FRAME",
@@ -524,11 +529,11 @@ def run_check(
                 severity="FAIL",
                 title="Black/blank opening frame detected",
                 message=(
-                    f"Opening frame(s) [{f_list}] are solid black (checked frames 0..{opening_window - 1}). "
+                    f"Opening frame(s) [{f_list}] are solid black (checked frames 0..{native(opening_window - 1)}). "
                     "Thumbnails and autoplay previews will look broken."
                 ),
                 details={
-                    "frames": opening_blacks,
+                    "frames": [native(f) for f in opening_blacks],
                     "timestamps": [format_timestamp(f / sample_fps) for f in opening_blacks],
                 },
             )
@@ -546,7 +551,7 @@ def run_check(
                 s = e = f
         runs.append((s, e))
         run_strs = [
-            f"f{a}..f{b} ({format_timestamp(a / sample_fps)})" if a != b else f"f{a} ({format_timestamp(a / sample_fps)})"
+            f"f{native(a)}..f{native(b)} ({format_timestamp(a / sample_fps)})" if a != b else f"f{native(a)} ({format_timestamp(a / sample_fps)})"
             for a, b in runs[:5]
         ]
         findings.append(
@@ -558,7 +563,7 @@ def run_check(
                 message=f"Detected {len(mid_blacks)} black frame(s) after intro: {', '.join(run_strs)}.",
                 details={
                     "frame_count": len(mid_blacks),
-                    "runs": [{"start_frame": a, "end_frame": b, "start_tc": format_timestamp(a / sample_fps)} for a, b in runs],
+                    "runs": [{"start_frame": native(a), "end_frame": native(b), "start_tc": format_timestamp(a / sample_fps)} for a, b in runs],
                 },
             )
         )
@@ -570,8 +575,8 @@ def run_check(
                 category="black_frames",
                 severity="WARN",
                 title="Solid white flash frame detected",
-                message=f"Detected {len(white_flashes)} solid white frame(s) starting at f{white_flashes[0]} ({format_timestamp(white_flashes[0] / sample_fps)}).",
-                details={"frames": white_flashes[:10]},
+                message=f"Detected {len(white_flashes)} solid white frame(s) starting at f{native(white_flashes[0])} ({format_timestamp(white_flashes[0] / sample_fps)}).",
+                details={"frames": [native(f) for f in white_flashes[:10]]},
             )
         )
 
@@ -582,7 +587,7 @@ def run_check(
                 category="black_frames",
                 severity="PASS",
                 title="No black or blank flashes",
-                message=f"Scanned {frames_scanned} frames including opening frames 0..{opening_window - 1}.",
+                message=f"Scanned {frames_scanned} frames including opening frames 0..{native(opening_window - 1)}.",
                 details={"frames_scanned": frames_scanned},
             )
         )
@@ -595,8 +600,8 @@ def run_check(
         if dur_sec >= max_freeze_sec:
             long_freezes.append(
                 {
-                    "start_frame": start_f,
-                    "end_frame": end_f,
+                    "start_frame": native(start_f),
+                    "end_frame": native(end_f),
                     "start_tc": format_timestamp(start_f / sample_fps),
                     "end_tc": format_timestamp(end_f / sample_fps),
                     "duration_sec": round(dur_sec, 2),
@@ -679,7 +684,7 @@ def run_check(
                         ZoneBleedResult(
                             zone_id=zone.id,
                             zone_label=zone.label,
-                            frame=fidx,
+                            frame=native(fidx),
                             timestamp_sec=round(fidx / sample_fps, 4),
                             edge_ratio=edge_ratio,
                             bleed_detected=hit,
@@ -709,7 +714,7 @@ def run_check(
                     message="High-contrast content detected inside restricted zone(s): " + "; ".join(zone_summaries) + ".",
                     details={
                         "preset": preset.name,
-                        "frames_checked": all_needed,
+                        "frames_checked": [native(f) for f in all_needed],
                         "violations": [
                             {
                                 "zone_id": h.zone_id,
@@ -731,7 +736,7 @@ def run_check(
                     severity="PASS",
                     title="Safe zones clear",
                     message=f"No high-contrast text or graphics bled into '{preset.name}' danger zones across {len(all_needed)} sampled frames.",
-                    details={"preset": preset.name, "frames_checked": all_needed},
+                    details={"preset": preset.name, "frames_checked": [native(f) for f in all_needed]},
                 )
             )
 
@@ -761,7 +766,7 @@ def run_check(
             badges.append(("BLEED", "warn"))
         sheet_items.append(
             {
-                "frame": fidx,
+                "frame": native(fidx),
                 "timestamp_sec": fidx / sample_fps,
                 "timestamp_tc": format_timestamp(fidx / sample_fps),
                 "image": img,
@@ -791,7 +796,7 @@ def run_check(
     if preset is not None and preset.zones:
         safe_frames = [
             {
-                "frame": fidx,
+                "frame": native(fidx),
                 "timestamp_sec": fidx / sample_fps,
                 "timestamp_tc": format_timestamp(fidx / sample_fps),
                 "image": extracted[fidx],
