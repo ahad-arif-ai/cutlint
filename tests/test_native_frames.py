@@ -45,6 +45,7 @@ def test_diff_native_segments_and_strips(high_fps_clips, tmp_path, capsys, rate,
     report = run_diff(original, edited, tmp_path, fps=rate)
     seg = report.segments[0]
     assert (seg.start_frame, seg.end_frame) == (60, last)
+    assert seg.peak_max_diff > 240  # Red to black, not capped by the signed difference.
     assert seg.peak_frame == round(seg.peak_sec * 60)
     data = json.loads((tmp_path / "diff_manifest.json").read_text(encoding="utf-8"))
     assert data["selected_strips"]

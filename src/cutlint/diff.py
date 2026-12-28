@@ -193,6 +193,10 @@ def _analyze_frame_pair(
     area_mask = ImageChops.lighter(_hot(luma, noise_floor), _hot(color, noise_floor * COLOR_FLOOR_SCALE))
     area_ratio = area_mask.histogram()[255] / (size[0] * size[1])
     max_diff = color.getextrema()[1]
+    if max_diff >= 127:
+        # The signed copy stops at 127. That is plenty for a verdict, but report the real peak.
+        full = ImageChops.difference(img_a, img_b).resize(size, Image.Resampling.BOX)
+        max_diff = channel_max(full).getextrema()[1]
     if area_ratio > 0 and area_ratio >= area_threshold or (
         luma.getextrema()[1] >= max(36, noise_floor * 2 + 10)
         and area_ratio >= max(0.0004, area_threshold * 0.25)
