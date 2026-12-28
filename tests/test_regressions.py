@@ -214,7 +214,7 @@ def test_long_clip_scan_and_sample_coverage(tmp_path):
     sampled = run_diff(base, flash, tmp_path / "sample", fps=1)
     assert sampled.frames_compared == 21
     data = json.loads((tmp_path / "sample/diff_manifest.json").read_text())
-    assert data["comparison"]["index_basis"] == "sample"
+    assert data["comparison"]["index_basis"] == "source" and data["comparison"]["sampled"] is True
     assert data["status"] == "SAMPLES_MATCH"
 
 

@@ -220,7 +220,6 @@ def render_diff_strips(
 
     y = header_h + top_gap
 
-    index_label = "sample" if sampled else "frame"
     if not rows:
         # Matching overlap can still have a format or duration change.
         banner_h = 46
@@ -263,7 +262,7 @@ def render_diff_strips(
                 draw,
                 pad_x + card_pad,
                 y + card_header_h // 2,
-                f"MIDPOINT SANITY CHECK  ·  {format_timestamp(mid_ts)}  ·  {index_label} {mid_f:04d}",
+                f"MIDPOINT SANITY CHECK  ·  {format_timestamp(mid_ts)}  ·  frame {mid_f:04d}",
                 mf,
                 TEXT_MUTED,
             )
@@ -332,13 +331,11 @@ def render_diff_strips(
             pw, _ = draw_pill(draw, lx, cy, f"CHANGE #{row_num}", "fail" if row["changed_pct"] >= 5.0 else "warn")
             lx += pw + 12
 
-            ts_txt = f"{row['timestamp_tc']}   {index_label} {row['frame']}"
+            ts_txt = f"{row['timestamp_tc']}   frame {row['frame']}"
             tw = draw_text_centered_y(draw, lx, cy, ts_txt, idx_font, TEXT)
             lx += tw + 14
 
             range_txt = f"segment {row['range_label']}"
-            if sampled:
-                range_txt = range_txt.replace("f", "s")
             draw_text_centered_y(draw, lx, cy, range_txt, meta_font, TEXT_MUTED)
 
             # Right side metrics

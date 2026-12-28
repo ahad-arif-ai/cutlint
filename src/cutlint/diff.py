@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from itertools import zip_longest
 from pathlib import Path
 from typing import Callable, Iterator
@@ -20,6 +21,7 @@ from cutlint.ffmpeg import (
     iter_selected_frames,
     probe_video,
     require_file,
+    source_frame,
 )
 from cutlint.pixels import channel_max, spread_5x5
 from cutlint.render.diff_strip import render_diff_strips
@@ -356,11 +358,6 @@ def _select_strip_frames(
                     "timestamp_tc": format_timestamp(seg.peak_sec),
                     "changed_pct": seg.peak_changed_pct,
                     "max_diff": seg.peak_max_diff,
-                    "range_label": (
-                        f"f{seg.start_frame}..f{seg.end_frame}"
-                        if seg.start_frame != seg.end_frame
-                        else f"f{seg.start_frame}"
-                    ),
                 }
             )
         return selected
@@ -377,11 +374,6 @@ def _select_strip_frames(
                 "timestamp_tc": format_timestamp(seg.peak_sec),
                 "changed_pct": seg.peak_changed_pct,
                 "max_diff": seg.peak_max_diff,
-                "range_label": (
-                    f"f{seg.start_frame}..f{seg.end_frame}"
-                    if seg.start_frame != seg.end_frame
-                    else f"f{seg.start_frame}"
-                ),
             }
         )
 
@@ -419,7 +411,6 @@ def _select_strip_frames(
                             "timestamp_tc": format_timestamp(cm.timestamp_sec),
                             "changed_pct": round(cm.changed_ratio * 100.0, 2),
                             "max_diff": cm.max_diff,
-                            "range_label": f"f{seg.start_frame}..f{seg.end_frame}",
                         }
                     )
 
@@ -537,13 +528,38 @@ def run_diff(
     indices = [item["frame"] for item in selected] or [midpoint.frame]
     old_frames = extract_frames_by_indices(old_path, indices, timeline_fps, disp_w, disp_h)
     new_frames = extract_frames_by_indices(new_path, indices, timeline_fps, disp_w, disp_h)
-    strip_rows = [
-        {**item, "old_img": old_frames[item["frame"]], "new_img": new_frames[item["frame"]]}
-        for item in selected
+
+    # Everything above works on the scan timeline. Reports show real frame numbers of the new video.
+    def native(index: int) -> int:
+        if not sampled:
+            return index
+        if new_info.is_vfr:
+            times = new_info.timestamps
+            after = min(bisect_left(times, index / sample_fps), len(times) - 1)
+            before = max(0, after - 1)
+            return min(before, after, key=lambda i: abs(times[i] - index / sample_fps))
+        return min(source_frame(index, sample_fps, new_info.fps), new_info.frame_count - 1)
+
+    segments = [
+        replace(seg, start_frame=native(seg.start_frame), end_frame=native(seg.end_frame),
+                peak_frame=native(seg.peak_frame))
+        for seg in segments
     ]
+    range_labels = {
+        seg.segment_id: (
+            f"f{seg.start_frame}..f{seg.end_frame}" if seg.start_frame != seg.end_frame else f"f{seg.start_frame}"
+        )
+        for seg in segments
+    }
     preview_pair = None if selected else (
-        old_frames[midpoint.frame], new_frames[midpoint.frame], midpoint.frame, midpoint.timestamp_sec
+        old_frames[midpoint.frame], new_frames[midpoint.frame], native(midpoint.frame), midpoint.timestamp_sec
     )
+    strip_rows = []
+    for item in selected:
+        index = item["frame"]
+        item["frame"] = native(index)
+        item["range_label"] = range_labels[item["segment_id"]]
+        strip_rows.append({**item, "old_img": old_frames[index], "new_img": new_frames[index]})
 
     strips_path = out_path / "diff_strips.png"
     render_diff_strips(

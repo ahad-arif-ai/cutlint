@@ -47,7 +47,9 @@ def write_diff_manifest(report: DiffReport, path: Path) -> None:
         "comparison": {
             "sample_fps": report.sample_fps,
             "frames_compared": report.frames_compared,
-            "index_basis": "sample" if report.sampled else "source",
+            "sampled": report.sampled,
+            "index_basis": "source",
+            "frame_numbers_from": "new_video",
             "unmatched_frames": report.unmatched_frames,
             "metadata_changes": report.metadata_changes,
             "changed_frames": report.changed_frames,
@@ -94,21 +96,20 @@ def write_diff_summary(report: DiffReport, path: Path) -> None:
     lines.append(f"- **Audio:** {_audio_line(report)}")
     if report.sampled:
         lines.append(f"- Source frames before and after: {report.old_video.frame_count} and {report.new_video.frame_count}")
-        lines.append("- Segment indices refer to the shared sampling timeline.")
+        lines.append("- Frame numbers are the source frames of the after video nearest to each sample.")
 
     lines.extend(["", "## Changed Segments", ""])
     if not report.segments:
         lines.append("No pixel changes exceeded the thresholds in the compared pairs.")
     else:
-        label = "Samples" if report.sampled else "Frames"
-        prefix = "s" if report.sampled else "f"
-        lines.append(f"| # | Time Range | {label} | Peak Moment | Peak Area Changed | Max Pixel Delta | Detected By |")
+        counted = " samples" if report.sampled else ""
+        lines.append(f"| # | Time Range | Frames | Peak Moment | Peak Area Changed | Max Pixel Delta | Detected By |")
         lines.append("|---|---|---|---|---|---|---|")
         for seg in report.segments:
             lines.append(
                 f"| {seg.segment_id} | `{format_timestamp(seg.start_sec)}` -> `{format_timestamp(seg.end_sec)}` "
-                f"| `{prefix}{seg.start_frame}..{prefix}{seg.end_frame}` ({seg.frame_count}) "
-                f"| `{prefix}{seg.peak_frame}` (`{format_timestamp(seg.peak_sec)}`) "
+                f"| `f{seg.start_frame}..f{seg.end_frame}` ({seg.frame_count}{counted}) "
+                f"| `f{seg.peak_frame}` (`{format_timestamp(seg.peak_sec)}`) "
                 f"| {seg.peak_changed_pct:.2f}% | {seg.peak_max_diff}/255 "
                 f"| {', '.join(name.replace('_', ' ') for name in seg.detected_by)} |"
             )

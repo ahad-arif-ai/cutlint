@@ -40,7 +40,7 @@ cutlint diff prev.mp4 new.mp4 --out ./qa-diff/
 ```
 
 1. Read `./qa-diff/diff_manifest.json` to see which timestamp ranges changed (`segments`, with `detected_by`) and whether the sound changed (`audio_status`, `audio.changes`).
-2. Check `audio.changes` and `comparison.metadata_changes` even when there are no changed segments. Matching timelines use every frame. Different rates, different variable timelines or an explicit rate override may produce a shared sampling timeline. In that case `comparison.index_basis` is `sample` and a successful match reports `SAMPLES_MATCH`. Inspect the source around critical cuts.
+2. Check `audio.changes` and `comparison.metadata_changes` even when there are no changed segments. Matching timelines use every frame. Different rates, different variable timelines or an explicit rate override may produce a shared sampling timeline. In that case `comparison.sampled` is `true` and a successful match reports `SAMPLES_MATCH`. Frame numbers are always source frames of the new video. Inspect the source around critical cuts.
 3. Inspect `./qa-diff/diff_strips.png` (Before | After | Amplified Change Heatmap) to verify:
    - Your intended fix actually landed on the expected frames.
    - Unrelated scenes did not shift or regress.

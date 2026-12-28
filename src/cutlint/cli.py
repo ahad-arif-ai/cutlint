@@ -221,11 +221,10 @@ def _cmd_diff(args: argparse.Namespace) -> int:
             print(f"[CHANGED] Picture matches in all {report.frames_compared} compared {unit}.")
         for reason in report.metadata_changes + report.audio.changes:
             print(f"  - {reason}")
-        prefix = "s" if report.sampled else "f"
         for seg in report.segments[:6]:
             print(
-                f"  - segment #{seg.segment_id}: {prefix}{seg.start_frame}..{prefix}{seg.end_frame} "
-                f"(peak {prefix}{seg.peak_frame}, {seg.peak_changed_pct:.2f}% area, delta {seg.peak_max_diff}/255)"
+                f"  - segment #{seg.segment_id}: f{seg.start_frame}..f{seg.end_frame} "
+                f"(peak f{seg.peak_frame}, {seg.peak_changed_pct:.2f}% area, delta {seg.peak_max_diff}/255)"
             )
     else:
         label = "SAMPLES MATCH" if report.sampled else "IDENTICAL"

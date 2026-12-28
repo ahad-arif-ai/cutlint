@@ -522,6 +522,13 @@ def measure_audio_windows(path: str | Path, window_sec: float) -> list[float]:
     return levels
 
 
+def source_frame(scan_index: int, sample_fps: float, source_fps: float) -> int:
+    """Map a sample time to the nearest zero-based frame on the source timeline."""
+    if sample_fps > 0 and source_fps > 0:
+        return round(scan_index / sample_fps * source_fps)
+    return scan_index
+
+
 def format_timestamp(seconds: float) -> str:
     """Format seconds as MM:SS.mmm or HH:MM:SS.mmm."""
     if seconds < 0:

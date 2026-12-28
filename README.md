@@ -35,7 +35,7 @@ Cutlint compares every frame on matching timelines, plus the audio, while ignori
 cutlint diff v1.mp4 v2.mp4 --out ./qa-diff/
 ```
 
-For different frame rates or mismatched variable timelines, Cutlint aligns the videos at the lower average frame rate. Use `--fps` to choose a common rate. A sampled comparison can miss a brief change. Its indices belong to the comparison timeline. The manifest reports `comparison.index_basis` as `sample` or `source`. Sampled matches report `SAMPLES_MATCH` and full matches report `IDENTICAL`. Both exit 0. Scripts can use `has_changes` for either mode, or `visual_status` and `audio_status` to tell the two apart.
+For different frame rates or mismatched variable timelines, Cutlint aligns the videos at the lower average frame rate. Use `--fps` to choose a common rate. A sampled comparison can miss a brief change. Frame numbers in the reports are always real source frames of the new video, taken from the nearest frame to each sample. The manifest sets `comparison.sampled` when a sampled timeline was used. Sampled matches report `SAMPLES_MATCH` and full matches report `IDENTICAL`. Both exit 0. Scripts can use `has_changes` for either mode, or `visual_status` and `audio_status` to tell the two apart.
 
 **Limits:** "Identical" means nothing exceeded the thresholds, not that the files match bit for bit. In our tests on 1080p clips, a one-digit edit was caught at a font size of 40 px and missed at 32 px. A small edit must also stay on screen for at least three frames. The audio check compares loudness over time, so it cannot tell two different recordings with the same loudness pattern apart. One frame inserted early shifts everything after it, and Cutlint reports all of those moving frames as changed.
 
