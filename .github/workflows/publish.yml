@@ -3,18 +3,14 @@ name: Publish to PyPI
 on:
   release:
     types: [published]
-  workflow_dispatch:
+
+permissions: {}
 
 jobs:
-  publish:
-    name: Build and Publish to PyPI
+  build:
+    name: Build distribution archives
     runs-on: ubuntu-latest
-    environment:
-      name: pypi
-      url: https://pypi.org/p/cutlint
-    permissions:
-      contents: read
-      id-token: write
+    permissions: {}
 
     steps:
       - name: Checkout repository
@@ -30,6 +26,29 @@ jobs:
 
       - name: Build sdist and wheel
         run: python -m build
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+  publish:
+    name: Publish to PyPI
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/cutlint
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
 
       - name: Publish package distributions to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
