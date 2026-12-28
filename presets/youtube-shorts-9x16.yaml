@@ -1,0 +1,55 @@
+name: youtube-shorts-9x16
+title: "YouTube Shorts (9:16 Vertical)"
+description: "Vertical Shorts player overlays and loudness targets for YouTube."
+version: 1
+
+video:
+  aspect_ratio: "9:16"
+  recommended_resolution: [1080, 1920]
+  fps: null
+  min_fps: 24
+  max_fps: 60
+  pixel_formats: ["yuv420p"]
+  color_range: null
+
+audio:
+  required: true
+  target_lufs: -14.0
+  lufs_tolerance: 3.0
+  max_true_peak_dbtp: -1.0
+
+qa:
+  max_freeze_seconds: 1.5
+  opening_black_frames: 4
+
+# Normalized 0.0-1.0 coordinates (origin top-left)
+zones:
+  - id: top_chrome
+    label: "Search & More Menu"
+    short_label: "TOP BAR"
+    kind: danger
+    x: 0.00
+    y: 0.00
+    w: 1.00
+    h: 0.10
+    color: "#F85149"
+
+  - id: right_controls
+    label: "Thumbs, Comments & Remix Rail"
+    short_label: "UI RAIL"
+    kind: danger
+    x: 0.82
+    y: 0.46
+    w: 0.18
+    h: 0.34
+    color: "#F85149"
+
+  - id: bottom_bar
+    label: "Channel, Subscribe & Title"
+    short_label: "TITLE BAR"
+    kind: danger
+    x: 0.00
+    y: 0.80
+    w: 1.00
+    h: 0.20
+    color: "#F0883E"

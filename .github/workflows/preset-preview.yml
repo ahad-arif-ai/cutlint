@@ -1,0 +1,104 @@
+name: Preset Preview
+
+on:
+  pull_request:
+    paths:
+      - "presets/*.yaml"
+      - "presets/*.yml"
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  preview:
+    name: Validate & Preview Changed Presets
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install cutlint
+        run: python -m pip install --upgrade pip && pip install -e .
+
+      - name: Validate changed presets and render previews
+        id: render
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          mkdir -p preset-previews
+          CHANGED=$(git diff --name-only --diff-filter=AM "origin/${BASE_REF}...HEAD" -- 'presets/*.yaml' 'presets/*.yml')
+          if [ -z "$CHANGED" ]; then
+            echo "has_files=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "has_files=true" >> "$GITHUB_OUTPUT"
+
+          python - "$CHANGED" <<'PY'
+          import sys
+          from pathlib import Path
+          from cutlint.presets import load_preset_file
+          from cutlint.render.safe_zones import render_preset_preview
+
+          files = [line.strip() for line in sys.argv[1].splitlines() if line.strip()]
+          rows = []
+          for f in files:
+              preset = load_preset_file(f)
+              out_png = Path("preset-previews") / f"{preset.name}-preview.png"
+              render_preset_preview(preset, out_png)
+              res = f"{preset.video.recommended_resolution[0]}x{preset.video.recommended_resolution[1]}" if preset.video.recommended_resolution else "-"
+              fps = f"{preset.video.fps:.0f} CFR" if preset.video.fps else f"{int(preset.video.min_fps or 24)}-{int(preset.video.max_fps or 60)}"
+              lufs = f"{preset.audio.target_lufs:.1f} ± {preset.audio.lufs_tolerance:.1f} LUFS ({preset.audio.max_true_peak_dbtp:+.1f} dBTP)"
+              rows.append(
+                  f"| `{preset.name}` | {preset.video.aspect_ratio or '-'} | `{res}` | `{fps}` | `{lufs}` | {len(preset.zones)} | `{out_png.name}` |"
+              )
+
+          summary = [
+              "<!-- cutlint-preset-preview -->",
+              "### cutlint Preset Validation & Preview",
+              "",
+              "All changed YAML presets passed schema & coordinate validation (`0.0`–`1.0`).",
+              "",
+              "| Preset | Aspect | Resolution | FPS | Audio Target | Zones | Preview Artifact |",
+              "|---|---|---|---|---|---|---|",
+              *rows,
+              "",
+              "Download the **`preset-previews`** artifact from this workflow run to visually inspect the rendered safe-zone diagrams.",
+          ]
+          Path("preset-previews/comment.md").write_text("\n".join(summary) + "\n", encoding="utf-8")
+          PY
+
+      - name: Upload preview PNGs artifact
+        if: steps.render.outputs.has_files == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: preset-previews
+          path: preset-previews/*.png
+          if-no-files-found: error
+
+      - name: Post or update PR summary comment
+        if: steps.render.outputs.has_files == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require("fs");
+            const body = fs.readFileSync("preset-previews/comment.md", "utf8");
+            const marker = "<!-- cutlint-preset-preview -->";
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+
+            const comments = await github.rest.issues.listComments({ owner, repo, issue_number });
+            const existing = comments.data.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }

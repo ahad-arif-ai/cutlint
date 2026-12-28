@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+
+# Testing & QA outputs
+.pytest_cache/
+qa/
+qa-diff/
+qa-ref/
+qa-preview/
+*.mp4
+*.mov
+*.mkv
+*.webm
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

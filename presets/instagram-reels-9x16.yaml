@@ -1,0 +1,66 @@
+name: instagram-reels-9x16
+title: "Instagram Reels (9:16 Vertical)"
+description: "Vertical Reels UI overlay zones and web loudness targets for Instagram."
+version: 1
+
+video:
+  aspect_ratio: "9:16"
+  recommended_resolution: [1080, 1920]
+  fps: null
+  min_fps: 24
+  max_fps: 60
+  pixel_formats: ["yuv420p"]
+  color_range: null
+
+audio:
+  required: true
+  target_lufs: -14.0
+  lufs_tolerance: 3.0
+  max_true_peak_dbtp: -1.0
+
+qa:
+  max_freeze_seconds: 1.5
+  opening_black_frames: 4
+
+# Normalized 0.0-1.0 coordinates (origin top-left)
+zones:
+  - id: top_header
+    label: "Reels Header & Camera"
+    short_label: "HEADER"
+    kind: danger
+    x: 0.00
+    y: 0.00
+    w: 1.00
+    h: 0.11
+    color: "#F85149"
+
+  - id: right_icons
+    label: "Like, Comment & Share Stack"
+    short_label: "ACTIONS"
+    kind: danger
+    x: 0.83
+    y: 0.50
+    w: 0.17
+    h: 0.29
+    color: "#F85149"
+
+  - id: bottom_meta
+    label: "Profile, Caption & Audio Pill"
+    short_label: "CAPTIONS"
+    kind: danger
+    x: 0.00
+    y: 0.79
+    w: 1.00
+    h: 0.21
+    color: "#F0883E"
+
+  - id: feed_crop_4x5
+    label: "4:5 Feed Grid Center Safe"
+    short_label: "4:5 GRID"
+    kind: guide
+    x: 0.00
+    y: 0.15
+    w: 1.00
+    h: 0.70
+    color: "#58A6FF"
+    check_outside: false

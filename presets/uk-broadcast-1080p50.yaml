@@ -1,0 +1,47 @@
+name: uk-broadcast-1080p50
+title: "UK Broadcast 1080p50 (EBU R95 / R128)"
+description: "UK/EBU broadcast HD delivery: 1080p50 CFR, -23 LUFS, -1.0 dBTP, EBU R95 action and title safe."
+version: 1
+
+video:
+  aspect_ratio: "16:9"
+  recommended_resolution: [1920, 1080]
+  fps: 50.0
+  min_fps: 50.0
+  max_fps: 50.0
+  pixel_formats: ["yuv420p", "yuv422p", "yuv422p10le"]
+  color_range: "tv"
+
+audio:
+  required: true
+  target_lufs: -23.0
+  lufs_tolerance: 1.0
+  max_true_peak_dbtp: -1.0
+
+qa:
+  max_freeze_seconds: 2.5
+  opening_black_frames: 4
+
+# EBU R95 safe areas (normalized 0.0-1.0, origin top-left)
+zones:
+  - id: action_safe
+    label: "EBU R95 Action Safe (3.5% Margin)"
+    short_label: "ACTION SAFE"
+    kind: guide
+    x: 0.035
+    y: 0.035
+    w: 0.930
+    h: 0.930
+    color: "#58A6FF"
+    check_outside: false
+
+  - id: title_safe
+    label: "EBU R95 Graphics / Title Safe (10% H, 5% V)"
+    short_label: "TITLE SAFE"
+    kind: guide
+    x: 0.100
+    y: 0.050
+    w: 0.800
+    h: 0.900
+    color: "#D29922"
+    check_outside: true

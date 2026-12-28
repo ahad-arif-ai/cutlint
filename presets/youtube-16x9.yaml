@@ -1,0 +1,56 @@
+name: youtube-16x9
+title: "YouTube (16:9 Widescreen)"
+description: "Widescreen player controls, CC captions, and web loudness targets for YouTube."
+version: 1
+
+video:
+  aspect_ratio: "16:9"
+  recommended_resolution: [1920, 1080]
+  fps: null
+  min_fps: 24
+  max_fps: 60
+  pixel_formats: ["yuv420p"]
+  color_range: null
+
+audio:
+  required: true
+  target_lufs: -14.0
+  lufs_tolerance: 3.0
+  max_true_peak_dbtp: -1.0
+
+qa:
+  max_freeze_seconds: 2.5
+  opening_black_frames: 4
+
+# Normalized 0.0-1.0 coordinates (origin top-left)
+zones:
+  - id: top_right_card
+    label: "Info Card Pill"
+    short_label: "INFO CARD"
+    kind: danger
+    x: 0.82
+    y: 0.03
+    w: 0.16
+    h: 0.09
+    color: "#F0883E"
+
+  - id: bottom_controls
+    label: "Player Scrubber & CC Captions"
+    short_label: "CONTROLS / CC"
+    kind: danger
+    x: 0.00
+    y: 0.85
+    w: 1.00
+    h: 0.15
+    color: "#F85149"
+
+  - id: title_safe
+    label: "5% Widescreen Title Safe"
+    short_label: "TITLE SAFE"
+    kind: guide
+    x: 0.05
+    y: 0.05
+    w: 0.90
+    h: 0.90
+    color: "#58A6FF"
+    check_outside: false
