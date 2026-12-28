@@ -233,3 +233,12 @@ def high_fps_clips(tmp_path_factory):
     frames = [red] * 60 + [black] * 60 + [red] * 60
     edited = _encode_frames_to_mp4(frames, folder / "edited.mp4", fps=60, audio_mode="none")
     return original, edited, ref
+
+
+@pytest.fixture
+def late_freeze_clip(tmp_path):
+    red = Image.new("RGB", (320, 180), "red")
+    blue = Image.new("RGB", red.size, "blue")
+    return _encode_frames_to_mp4(
+        [red] * 60 + [blue] * 120, tmp_path / "late-freeze.mp4", fps=60, audio_mode="none"
+    )

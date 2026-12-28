@@ -595,9 +595,12 @@ def run_check(
     # Report frozen/static holds
     freeze_frame_set: set[int] = set()
     long_freezes: list[dict[str, Any]] = []
+    first_freeze_scan: tuple[int, int] | None = None
     for start_f, end_f in freeze_runs:
         dur_sec = (end_f - start_f + 1) / sample_fps
         if dur_sec >= max_freeze_sec:
+            if first_freeze_scan is None:
+                first_freeze_scan = (start_f, end_f)
             long_freezes.append(
                 {
                     "start_frame": native(start_f),
@@ -651,8 +654,9 @@ def run_check(
     if opening_blacks and 0 not in sheet_indices and frames_scanned > 0:
         sheet_indices[0] = 0
     # Guarantee midpoint of first long freeze is visible
-    if long_freezes:
-        f_mid = (long_freezes[0]["start_frame"] + long_freezes[0]["end_frame"]) // 2
+    if first_freeze_scan is not None:
+        start_idx, end_idx = first_freeze_scan
+        f_mid = (start_idx + end_idx) // 2
         if f_mid not in sheet_indices and len(sheet_indices) >= 3:
             # Replace closest interior frame
             closest_i = min(range(1, len(sheet_indices) - 1), key=lambda i: abs(sheet_indices[i] - f_mid))

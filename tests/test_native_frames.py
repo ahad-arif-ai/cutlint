@@ -59,3 +59,19 @@ def test_compare_native_labels(high_fps_clips, tmp_path):
 
 def test_non_integer_scan_ratio():
     assert source_frame(239, 30, 50) == 398
+
+
+def test_late_freeze_keeps_all_contact_sheet_tiles(late_freeze_clip, tmp_path):
+    with patch.object(check, "render_contact_sheet", wraps=check.render_contact_sheet) as sheet:
+        report = check.run_check(late_freeze_clip, tmp_path)
+    hold = next(f for f in report.findings if f.code == "FROZEN_HOLD").details["holds"][0]
+    assert (hold["start_frame"], hold["end_frame"]) == (60, 178)
+    items = sheet.call_args.kwargs["items"]
+    assert len(items) == 9
+    # Scan indices 30..89 have midpoint 59, labelled as source frame 118.
+    assert any(item["frame"] == 118 for item in items)
+
+
+def test_source_frame_falls_back_to_scan_index_for_invalid_rates():
+    for sample, source in [(0, 60), (-1, 60), (30, 0), (30, -1)]:
+        assert source_frame(7, sample, source) == 7
