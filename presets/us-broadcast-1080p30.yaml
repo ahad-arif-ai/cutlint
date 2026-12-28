@@ -1,0 +1,47 @@
+name: us-broadcast-1080p30
+title: "US Broadcast 1080p30 (ATSC A/85 / CALM Act)"
+description: "US broadcast HD delivery: 1080p29.97 CFR, -24 LUFS, -2.0 dBTP, SMPTE ST 2046-1 action and title safe."
+version: 1
+
+video:
+  aspect_ratio: "16:9"
+  recommended_resolution: [1920, 1080]
+  fps: 29.97
+  min_fps: 29.97
+  max_fps: 30.0
+  pixel_formats: ["yuv420p", "yuv422p", "yuv422p10le"]
+  color_range: "tv"
+
+audio:
+  required: true
+  target_lufs: -24.0
+  lufs_tolerance: 2.0
+  max_true_peak_dbtp: -2.0
+
+qa:
+  max_freeze_seconds: 2.5
+  opening_black_frames: 4
+
+# SMPTE ST 2046-1 (2019) safe areas (normalized 0.0-1.0, origin top-left)
+zones:
+  - id: action_safe
+    label: "SMPTE ST 2046-1 Action Safe (3.5% Margin)"
+    short_label: "ACTION SAFE"
+    kind: guide
+    x: 0.035
+    y: 0.035
+    w: 0.930
+    h: 0.930
+    color: "#58A6FF"
+    check_outside: false
+
+  - id: title_safe
+    label: "SMPTE ST 2046-1 Title Safe (5% Margin)"
+    short_label: "TITLE SAFE"
+    kind: guide
+    x: 0.050
+    y: 0.050
+    w: 0.900
+    h: 0.900
+    color: "#D29922"
+    check_outside: true
