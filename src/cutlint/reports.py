@@ -20,15 +20,28 @@ def _iso_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def clear_artifacts(out_dir: str | Path, names: tuple[str, ...]) -> Path:
+    """Create the output folder and remove only the named reports left there by an earlier run."""
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        stale = out_path / name
+        if stale.is_file():
+            stale.unlink()
+    return out_path
+
+
 def write_diff_manifest(report: DiffReport, path: Path) -> None:
     payload = {
-        "schema_version": 1,
+        "schema_version": 2,
         "tool": "cutlint",
         "tool_version": __version__,
         "command": "diff",
         "generated_at": _iso_now(),
         "status": "CHANGED" if report.has_changes else ("SAMPLES_MATCH" if report.sampled else "IDENTICAL"),
         "has_changes": report.has_changes,
+        "visual_status": "CHANGED" if report.changed_frames else "MATCH",
+        "audio_status": report.audio.status,
         "old_video": report.old_video.to_dict(),
         "new_video": report.new_video.to_dict(),
         "comparison": {
@@ -43,6 +56,7 @@ def write_diff_manifest(report: DiffReport, path: Path) -> None:
             "noise_floor": report.noise_floor,
             "area_threshold": report.area_threshold,
         },
+        "audio": report.audio.to_dict(),
         "segments": [s.to_dict() for s in report.segments],
         "selected_strips": report.selected_frames,
         "artifacts": report.artifacts,
@@ -50,10 +64,19 @@ def write_diff_manifest(report: DiffReport, path: Path) -> None:
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
 
+def _audio_line(report: DiffReport) -> str:
+    audio = report.audio
+    if audio.changes:
+        return "; ".join(audio.changes)
+    if audio.status == "NO_AUDIO":
+        return "neither video has an audio track"
+    return "matches in loudness and level over time"
+
+
 def write_diff_summary(report: DiffReport, path: Path) -> None:
     old_name = Path(report.old_video.path).name
     new_name = Path(report.new_video.path).name
-    status_label = "CHANGES DETECTED" if report.has_changes else "NO VISUAL CHANGES"
+    status_label = "CHANGES DETECTED" if report.has_changes else "NO CHANGES"
 
     unit = "timeline samples" if report.sampled else "source frames"
     if report.sampled and not report.has_changes:
@@ -66,6 +89,9 @@ def write_diff_summary(report: DiffReport, path: Path) -> None:
         f"- **Scanned:** {report.frames_compared} {unit} @ {report.sample_fps} fps (`{report.changed_frames}` changed)",
     ]
     lines.extend(f"- {reason}" for reason in report.metadata_changes)
+    visual = f"{len(report.segments)} changed segment(s)" if report.segments else "no changes above the thresholds"
+    lines.append(f"- **Picture:** {visual}")
+    lines.append(f"- **Audio:** {_audio_line(report)}")
     if report.sampled:
         lines.append(f"- Source frames before and after: {report.old_video.frame_count} and {report.new_video.frame_count}")
         lines.append("- Segment indices refer to the shared sampling timeline.")
@@ -76,14 +102,15 @@ def write_diff_summary(report: DiffReport, path: Path) -> None:
     else:
         label = "Samples" if report.sampled else "Frames"
         prefix = "s" if report.sampled else "f"
-        lines.append(f"| # | Time Range | {label} | Peak Moment | Peak Area Changed | Max Pixel Delta |")
-        lines.append("|---|---|---|---|---|---|")
+        lines.append(f"| # | Time Range | {label} | Peak Moment | Peak Area Changed | Max Pixel Delta | Detected By |")
+        lines.append("|---|---|---|---|---|---|---|")
         for seg in report.segments:
             lines.append(
                 f"| {seg.segment_id} | `{format_timestamp(seg.start_sec)}` -> `{format_timestamp(seg.end_sec)}` "
                 f"| `{prefix}{seg.start_frame}..{prefix}{seg.end_frame}` ({seg.frame_count}) "
                 f"| `{prefix}{seg.peak_frame}` (`{format_timestamp(seg.peak_sec)}`) "
-                f"| {seg.peak_changed_pct:.2f}% | {seg.peak_max_diff}/255 |"
+                f"| {seg.peak_changed_pct:.2f}% | {seg.peak_max_diff}/255 "
+                f"| {', '.join(name.replace('_', ' ') for name in seg.detected_by)} |"
             )
 
     lines.extend(
@@ -101,7 +128,7 @@ def write_diff_summary(report: DiffReport, path: Path) -> None:
 
 def write_check_manifest(report: CheckReport, path: Path) -> None:
     payload = {
-        "schema_version": 1,
+        "schema_version": 2,
         "tool": "cutlint",
         "tool_version": __version__,
         "command": "check",
@@ -112,6 +139,7 @@ def write_check_manifest(report: CheckReport, path: Path) -> None:
             "warn": report.warn_count,
             "pass": report.pass_count,
         },
+        "skipped_checks": list(report.skipped),
         "video": report.video.to_dict(),
         "preset": report.preset.name if report.preset else None,
         "scan": {
@@ -142,6 +170,8 @@ def write_check_summary(report: CheckReport, path: Path) -> None:
         f"- **Coverage:** {report.frames_scanned}/{v.frame_count} source frames checked",
         f"- **Summary:** **{report.fail_count} FAIL** · **{report.warn_count} WARN** · **{report.pass_count} PASS**",
     ]
+    if report.skipped:
+        lines.append(f"- **Skipped by request:** {', '.join(report.skipped)}")
     if report.status == "FAIL" and not report.fail_count:
         lines.append("- Strict mode treats warnings as failures.")
     if report.loudness is not None:

@@ -73,7 +73,7 @@ class AudioSpec:
 
 @dataclass(slots=True)
 class QASpec:
-    max_freeze_seconds: float = 2.0
+    max_freeze_seconds: float = 3.0
     opening_black_frames: int = 4
 
 
@@ -209,7 +209,7 @@ def parse_preset_dict(data: dict[str, Any], source_path: str | None = None) -> P
         raise PresetError("lufs_tolerance cannot be negative.")
     q_raw = data.get("qa", {})
     qa = QASpec(
-        max_freeze_seconds=_number(q_raw.get("max_freeze_seconds", 2.0), "max_freeze_seconds"),
+        max_freeze_seconds=_number(q_raw.get("max_freeze_seconds", QASpec().max_freeze_seconds), "max_freeze_seconds"),
         opening_black_frames=_integer(q_raw.get("opening_black_frames", 4), "opening_black_frames", 0),
     )
     if qa.max_freeze_seconds <= 0:
@@ -265,7 +265,18 @@ def parse_preset_dict(data: dict[str, Any], source_path: str | None = None) -> P
     )
 
 
-def _iter_preset_files() -> list[tuple[str, Path]]:
+def _is_unrelated_yaml(path: Path) -> bool:
+    """True for valid YAML that is not a cutlint preset. Many projects keep a presets/ folder of their own."""
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (yaml.YAMLError, ValueError, OSError):
+        return False  # Possibly a preset with a typo, so let the loader report the problem.
+    return not (
+        isinstance(data, dict) and "name" in data and any(key in data for key in ("video", "audio", "qa", "zones"))
+    )
+
+
+def _iter_preset_files(ignored: list[Path] | None = None) -> list[tuple[str, Path]]:
     """Discover built-in and local ./presets YAML files. Local overrides built-in by name."""
     found: dict[str, Path] = {}
 
@@ -293,16 +304,26 @@ def _iter_preset_files() -> list[tuple[str, Path]]:
     if cwd_presets.is_dir():
         for p in sorted(cwd_presets.iterdir()):
             if p.suffix.lower() in (".yaml", ".yml") and p.is_file():
+                if _is_unrelated_yaml(p):
+                    if ignored is not None:
+                        ignored.append(p)
+                    continue
                 found[p.stem.lower()] = p
 
     return sorted(found.items(), key=lambda kv: kv[0])
 
 
-def list_presets() -> list[Preset]:
-    """Return all available presets sorted by name."""
+def list_presets(warnings: list[str] | None = None) -> list[Preset]:
+    """Return all usable presets sorted by name. Skipped files are described in `warnings`."""
     presets: list[Preset] = []
-    for _, path in _iter_preset_files():
-        presets.append(load_preset_file(path))
+    notes = warnings if warnings is not None else []
+    ignored: list[Path] = []
+    for _, path in _iter_preset_files(ignored):
+        try:
+            presets.append(load_preset_file(path))
+        except PresetError as exc:
+            notes.append(f"Skipped {path.name}: {str(exc).splitlines()[0]}")
+    notes.extend(f"Skipped {path.name}: not a cutlint preset." for path in ignored)
     return sorted(presets, key=lambda p: p.name)
 
 
@@ -312,7 +333,7 @@ def load_preset_file(path: str | Path) -> Preset:
         raise PresetError(f"Preset file not found: {p}")
     try:
         raw = yaml.safe_load(p.read_text(encoding="utf-8"))
-    except yaml.YAMLError as exc:
+    except (yaml.YAMLError, UnicodeDecodeError) as exc:
         raise PresetError(f"Failed to parse YAML in '{p}': {exc}") from exc
     return parse_preset_dict(raw, source_path=str(p.resolve()))
 
@@ -332,8 +353,11 @@ def load_preset(name_or_path: str) -> Preset:
         return load_preset_file(discovered[normalized])
 
     # Also match by `name:` field inside YAML
-    for _, p in discovered.items():
-        preset = load_preset_file(p)
+    for p in discovered.values():
+        try:
+            preset = load_preset_file(p)
+        except PresetError:
+            continue
         if preset.name.lower() == normalized:
             return preset
 

@@ -13,9 +13,12 @@ from cutlint.ffmpeg import (
     extract_frames_by_indices,
     format_timestamp,
     probe_video,
+    require_file,
 )
 from cutlint.render.compare_strip import render_compare_strip
-from cutlint.reports import write_compare_manifest, write_compare_summary
+from cutlint.reports import clear_artifacts, write_compare_manifest, write_compare_summary
+
+COMPARE_ARTIFACTS = ("compare_manifest.json", "summary.md", "compare_strip.png")
 
 
 @dataclass(slots=True)
@@ -90,10 +93,9 @@ def run_compare(
         raise FileNotFoundError(f"Reference image not found: {ref_file}")
 
     ref_img = Image.open(ref_file).convert("RGB")
+    require_file(video_path)
+    out_path = clear_artifacts(out_dir, COMPARE_ARTIFACTS)
     video = probe_video(video_path)
-
-    out_path = Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
 
     frame_count = video.frame_count
     count = max(1, min(count, 6))

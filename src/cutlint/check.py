@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Collection
 
 from PIL import Image, ImageChops, ImageFilter
 
@@ -18,11 +18,19 @@ from cutlint.ffmpeg import (
     iter_proxy_frames,
     measure_audio_loudness,
     probe_video,
+    require_file,
 )
-from cutlint.presets import Preset, ZoneSpec
+from cutlint.presets import Preset, QASpec, ZoneSpec
 from cutlint.render.contact_sheet import render_contact_sheet
 from cutlint.render.safe_zones import render_safe_zones_sheet
-from cutlint.reports import write_check_manifest, write_check_summary
+from cutlint.reports import clear_artifacts, write_check_manifest, write_check_summary
+
+CHECK_NAMES = ("format", "black", "freeze", "audio", "safe_zones")
+TEXT_CELL = 10            # Pixels of the scan copy, close to the height of small caption letters
+TEXT_MIN_CELLS = 4
+TEXT_MIN_DENSITY = 0.10
+MAX_BLEED_RANGES = 25
+CHECK_ARTIFACTS = ("manifest.json", "summary.md", "contact_sheet.png", "safe_zones.png")
 
 
 @dataclass(slots=True)
@@ -46,6 +54,7 @@ class ZoneBleedResult:
     timestamp_sec: float
     edge_ratio: float
     bleed_detected: bool
+    text_like: bool = False
 
 
 @dataclass(slots=True)
@@ -62,15 +71,16 @@ class CheckReport:
     warn_count: int
     pass_count: int
     artifacts: dict[str, str]
+    skipped: tuple[str, ...] = ()
 
 
-def _luma_stats(img_rgb: Image.Image) -> tuple[float, float, int]:
-    """Compute (mean_luma, std_luma, p99_luma) purely from Pillow's C histogram."""
+def _luma_stats(img_rgb: Image.Image) -> tuple[float, float, int, int, float]:
+    """Compute (mean, std, p99, max, bright_ratio) of luma purely from Pillow's C histogram."""
     luma = img_rgb.convert("L")
     hist = luma.histogram()
     total = img_rgb.width * img_rgb.height
     if total == 0:
-        return 0.0, 0.0, 0
+        return 0.0, 0.0, 0, 0, 0.0
 
     mean = sum(i * c for i, c in enumerate(hist)) / total
     var = sum(((i - mean) ** 2) * c for i, c in enumerate(hist)) / total
@@ -85,7 +95,79 @@ def _luma_stats(img_rgb: Image.Image) -> tuple[float, float, int]:
             p99 = i
             break
 
-    return mean, std, p99
+    return mean, std, p99, luma.getextrema()[1], sum(hist[40:]) / total
+
+
+def _is_solid_black(mean: float, p99: int, bright_ratio: float) -> bool:
+    """A thin title covers under 1% of a black frame, so look for any bright strokes as well."""
+    return mean < 8.0 and p99 < 24 and bright_ratio < 0.0002
+
+
+def _ramps_up(levels: list[float], min_total: float) -> bool:
+    """True when brightness climbs away from the first value in several steps, not in one jump."""
+    steps: list[float] = []
+    flat = 0
+    for prev, cur in zip(levels, levels[1:]):
+        if cur > prev:
+            steps.append(cur - prev)
+            flat = 0
+        elif cur < prev or flat == 3:  # Repeated frames are normal when frame rates are mixed.
+            break
+        else:
+            flat += 1
+    total = sum(steps)
+    return len(steps) >= 3 and total >= min_total and max(steps) <= total * 0.5
+
+
+@dataclass(slots=True)
+class BlackRun:
+    start: int  # Source frame numbers
+    end: int
+    duration: float
+    kind: str  # fade | opening | ending | flash | whole
+
+
+def _classify_black_runs(
+    black: list[bool],
+    means: list[float],
+    peaks: list[float],
+    scanned: list[int],
+    times: tuple[float, ...],
+    video_duration: float,
+    opening_window: int,
+) -> list[BlackRun]:
+    """Separate smooth fades through black from abrupt black frames."""
+    runs: list[BlackRun] = []
+    last = len(scanned) - 1
+    i = 0
+    while i <= last:
+        if not black[i]:
+            i += 1
+            continue
+        j = i
+        while j < last and black[j + 1]:
+            j += 1
+        start, end = scanned[i], scanned[j]
+        stop = times[scanned[j + 1]] if j < last else max(video_duration, times[end])
+        duration = stop - times[start]
+        # A fade shows in the average level, the brightest pixel, or both.
+        fades_in = _ramps_up(means[j:j + 400], 0.5) or _ramps_up(peaks[j:j + 400], 24)
+        before = slice(max(0, i - 400), i + 1)
+        fades_out = _ramps_up(means[before][::-1], 0.5) or _ramps_up(peaks[before][::-1], 24)
+        if i == 0 and j == last:
+            kind = "whole"
+        elif i == 0:
+            kind = "fade" if fades_in else "opening"
+        elif j == last:
+            kind = "fade" if fades_out else "ending"
+        elif (fades_in and fades_out) or ((fades_in or fades_out) and duration >= 0.15):
+            # A brief one-sided dip may be a dropped frame in the middle of a fade.
+            kind = "fade"
+        else:
+            kind = "opening" if start < opening_window else "flash"
+        runs.append(BlackRun(start, end, round(duration, 3), kind))
+        i = j + 1
+    return runs
 
 
 def _frame_delta(blur_prev: Image.Image, blur_curr: Image.Image) -> tuple[float, int]:
@@ -405,33 +487,97 @@ def _edge_ratio_in_box(edge_img: Image.Image, box: tuple[int, int, int, int], ed
     return strong / total
 
 
+def _has_text_like_cluster(luma: Image.Image, box: tuple[int, int, int, int]) -> bool:
+    """Look for a short row of closely spaced vertical strokes, however empty the rest of the box is.
+
+    This is a hint, not text recognition. A single line or shape edge fills too few cells in a row.
+    """
+    crop = luma.crop(box)
+    cols, rows = crop.width // TEXT_CELL, crop.height // TEXT_CELL
+    if cols < 3 or rows < 1:
+        return False
+    strokes = ImageChops.difference(crop, crop.transform(crop.size, Image.Transform.AFFINE, (1, 0, -1, 0, 1, 0)))
+    strokes = strokes.crop((1, 0, cols * TEXT_CELL, rows * TEXT_CELL)).point([255 if v > 42 else 0 for v in range(256)])
+    cells = strokes.resize((cols, rows), Image.Resampling.BOX).tobytes()
+    needed = min(TEXT_MIN_CELLS, cols)
+    for row in range(rows):
+        length = 0
+        for value in cells[row * cols:(row + 1) * cols]:
+            length = length + 1 if value >= 255 * TEXT_MIN_DENSITY else 0
+            if length >= needed:
+                return True
+    return False
+
+
 def _measure_zone_bleed(
+    luma: Image.Image,
     edges: Image.Image,
     zone: ZoneSpec,
     bleed_threshold: float = 0.015,
-) -> tuple[float, bool]:
-    """Detect high-contrast text/graphic edges bleeding into a danger zone (or outside a title-safe guide)."""
+) -> tuple[float, bool, bool]:
+    """Return (edge_ratio, bleeds, text_like) for a danger zone, or for the margins of a title-safe guide."""
     w, h = edges.size
-    box = zone.to_pixel_box(w, h)
+    x1, y1, x2, y2 = box = zone.to_pixel_box(w, h)
 
     if zone.kind == "danger":
-        ratio = _edge_ratio_in_box(edges, box)
-        return round(ratio, 4), ratio >= bleed_threshold
-
-    if zone.kind == "guide" and zone.check_outside:
-        x1, y1, x2, y2 = box
+        areas = [box]
+    elif zone.check_outside:
         # Inspect the 4 outer margin bands outside the safe box
-        strips = [
+        areas = [
             (0, 0, w, y1),          # top margin
             (0, y2, w, h),          # bottom margin
             (0, y1, x1, y2),        # left margin
             (x2, y1, w, y2),        # right margin
         ]
-        ratios = [_edge_ratio_in_box(edges, s) for s in strips if (s[2] - s[0]) >= 6 and (s[3] - s[1]) >= 6]
-        peak_ratio = max(ratios) if ratios else 0.0
-        return round(peak_ratio, 4), peak_ratio >= bleed_threshold
+        areas = [a for a in areas if (a[2] - a[0]) >= 6 and (a[3] - a[1]) >= 6]
+    else:
+        return 0.0, False, False
 
-    return 0.0, False
+    ratio = max((_edge_ratio_in_box(edges, a) for a in areas), default=0.0)
+    text_like = any(_has_text_like_cluster(luma, a) for a in areas)
+    return round(ratio, 4), ratio >= bleed_threshold or text_like, text_like
+
+
+def _summarize_bleeds(hits: list[ZoneBleedResult], scanned: list[int]) -> list[dict[str, Any]]:
+    """Group consecutive hits per zone, so a long clip does not list every frame."""
+    position = {frame: i for i, frame in enumerate(scanned)}
+    by_zone: dict[str, list[ZoneBleedResult]] = {}
+    for hit in hits:
+        by_zone.setdefault(hit.zone_id, []).append(hit)
+
+    summary = []
+    for zone_id, group in by_zone.items():
+        ranges: list[list[ZoneBleedResult]] = []
+        for hit in group:
+            # Bridge gaps of a few frames, where moving content hovers around the threshold.
+            if ranges and position[hit.frame] - position[ranges[-1][-1].frame] <= 4:
+                ranges[-1].append(hit)
+            else:
+                ranges.append([hit])
+        worst = max(group, key=lambda h: h.edge_ratio)
+        summary.append({
+            "zone_id": zone_id,
+            "zone_label": group[0].zone_label,
+            "frames_flagged": len(group),
+            "text_like": any(h.text_like for h in group),
+            "worst_frame": {
+                "frame": worst.frame,
+                "timestamp_tc": format_timestamp(worst.timestamp_sec),
+                "edge_pct": round(worst.edge_ratio * 100.0, 2),
+            },
+            "ranges": [
+                {
+                    "start_frame": g[0].frame,
+                    "end_frame": g[-1].frame,
+                    "start_tc": format_timestamp(g[0].timestamp_sec),
+                    "end_tc": format_timestamp(g[-1].timestamp_sec),
+                    "frames_flagged": len(g),
+                }
+                for g in ranges[:MAX_BLEED_RANGES]
+            ],
+            "ranges_omitted": max(0, len(ranges) - MAX_BLEED_RANGES),
+        })
+    return summary
 
 
 def _pick_even_indices(total_frames: int, count: int) -> list[int]:
@@ -448,37 +594,45 @@ def run_check(
     strict: bool = False,
     no_audio_ok: bool = False,
     fps: float | None = None,
+    skip: Collection[str] = (),
 ) -> CheckReport:
-    """Run all deterministic QA checks and generate manifest.json, summary.md, contact_sheet.png, and safe_zones.png."""
+    """Run the QA checks and generate manifest.json, summary.md, contact_sheet.png, and safe_zones.png."""
+    unknown = set(skip) - set(CHECK_NAMES)
+    if unknown:
+        raise ValueError(f"Unknown check: {', '.join(sorted(unknown))}. Choose from {', '.join(CHECK_NAMES)}.")
+    skipped = tuple(name for name in CHECK_NAMES if name in skip)
+    require_file(video_path)
+    out_path = clear_artifacts(out_dir, CHECK_ARTIFACTS)
     video = probe_video(video_path)
-    out_path = Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
 
     findings: list[CheckFinding] = []
 
     # 1. Format / FPS / Color checks
-    findings.extend(_check_format_and_color(video, preset))
+    if "format" not in skipped:
+        findings.extend(_check_format_and_color(video, preset))
 
     # Keep source indices and presentation times, including the actual opening frames.
     sample_fps = min(fps, video.fps) if fps else video.fps
     times = video.timestamps
     opening_window = min(video.frame_count, preset.qa.opening_black_frames if preset else 4)
-    max_freeze_sec = preset.qa.max_freeze_seconds if preset else 2.0
+    max_freeze_sec = preset.qa.max_freeze_seconds if preset else QASpec().max_freeze_seconds
     is_vertical = video.height > video.width
     disp_w, disp_h = compute_scaled_size(
         video.width, video.height, max_width=420 if is_vertical else 540, max_height=760
     )
     proxy_w, proxy_h = compute_scaled_size(video.width, video.height, max_width=256, max_height=256)
     zones = [z for z in preset.zones if z.kind == "danger" or z.check_outside] if preset else []
+    if "safe_zones" in skipped:
+        zones = []
     scan_w, scan_h = (disp_w, disp_h) if zones else (proxy_w, proxy_h)
     hits: list[ZoneBleedResult] = []
     bleed_by_frame: dict[int, set[str]] = {}
     scanned: list[int] = []
 
-    opening_blacks: list[int] = []
-    mid_blacks: list[int] = []
+    is_black: list[bool] = []
+    means: list[float] = []
+    peaks: list[float] = []
     white_flashes: list[int] = []
-    black_set: set[int] = set()
 
     freeze_runs: list[tuple[int, int]] = []  # (start_frame, end_frame)
     cur_freeze_start: int | None = None
@@ -493,24 +647,19 @@ def run_check(
             next_tick = tick + 1
         scanned.append(idx)
         if zones:
-            edges = img.convert("L").filter(ImageFilter.FIND_EDGES)
+            scan_luma = img.convert("L")
+            edges = scan_luma.filter(ImageFilter.FIND_EDGES)
             for zone in zones:
-                ratio, hit = _measure_zone_bleed(edges, zone)
+                ratio, hit, text_like = _measure_zone_bleed(scan_luma, edges, zone)
                 if hit:
-                    hits.append(ZoneBleedResult(zone.id, zone.label, idx, round(ts, 6), ratio, True))
+                    hits.append(ZoneBleedResult(zone.id, zone.label, idx, round(ts, 6), ratio, True, text_like))
                     bleed_by_frame.setdefault(idx, set()).add(zone.id)
             img = img.resize((proxy_w, proxy_h), Image.Resampling.BILINEAR)
-        mean_l, std_l, p99_l = _luma_stats(img)
-        is_black = mean_l < 8.0 and p99_l < 24
-        is_white = mean_l > 246.0 and std_l < 2.5
-
-        if is_black:
-            black_set.add(idx)
-            if idx < opening_window:
-                opening_blacks.append(idx)
-            else:
-                mid_blacks.append(idx)
-        elif is_white:
+        mean_l, std_l, p99_l, max_l, bright = _luma_stats(img)
+        is_black.append(_is_solid_black(mean_l, p99_l, bright))
+        means.append(mean_l)
+        peaks.append(max_l)
+        if mean_l > 246.0 and std_l < 2.5:
             white_flashes.append(idx)
 
         curr_blur = img.filter(ImageFilter.GaussianBlur(radius=1.0))
@@ -535,51 +684,81 @@ def run_check(
         freeze_runs.append((cur_freeze_start, scanned[-1]))
 
     # Report black/blank flash findings
-    if opening_blacks:
-        f_list = ", ".join(str(f) for f in opening_blacks)
+    black_runs = _classify_black_runs(is_black, means, peaks, scanned, times, video.duration, max(1, opening_window))
+    if "black" in skipped:
+        black_runs, white_flashes = [], []
+    black_set = {idx for idx, black in zip(scanned, is_black) if black}
+    fades = [run for run in black_runs if run.kind == "fade"]
+    bad_runs = [run for run in black_runs if run.kind != "fade"]
+    bad_black_set = {idx for idx in black_set if any(run.start <= idx <= run.end for run in bad_runs)}
+    fade_set = {idx for idx in black_set if any(run.start <= idx <= run.end for run in fades)}
+
+    def label(run: BlackRun) -> str:
+        span = f"f{run.start}..f{run.end}" if run.start != run.end else f"f{run.start}"
+        return f"{span} ({format_timestamp(times[run.start])})"
+
+    def run_details(runs: list[BlackRun]) -> list[dict[str, Any]]:
+        return [
+            {"start_frame": x.start, "end_frame": x.end, "start_tc": format_timestamp(times[x.start]),
+             "duration_sec": x.duration}
+            for x in runs
+        ]
+
+    opening_runs = [run for run in bad_runs if run.kind in ("opening", "whole")]
+    ending_runs = [run for run in bad_runs if run.kind == "ending"]
+    flash_runs = [run for run in bad_runs if run.kind == "flash"]
+    if opening_runs:
+        frames = [f for f in sorted(bad_black_set) if f < max(1, opening_window)]
+        if opening_runs[0].kind == "whole":
+            message = f"Every checked frame is solid black ({video.duration:.2f}s)."
+        else:
+            message = (
+                f"The video opens on solid black and does not fade in: {', '.join(map(label, opening_runs))}. "
+                "Thumbnails and autoplay previews will look broken."
+            )
         findings.append(
             CheckFinding(
                 code="OPENING_BLACK_FRAME",
                 category="black_frames",
                 severity="FAIL",
                 title="Black/blank opening frame detected",
-                message=(
-                    f"Opening frame(s) [{f_list}] are solid black (checked frames 0..{opening_window - 1}). "
-                    "Thumbnails and autoplay previews will look broken."
-                ),
+                message=message,
                 details={
-                    "frames": opening_blacks,
-                    "timestamps": [format_timestamp(times[f]) for f in opening_blacks],
+                    "frames": frames,
+                    "timestamps": [format_timestamp(times[f]) for f in frames],
+                    "runs": run_details(opening_runs),
                 },
             )
         )
 
-    if mid_blacks:
-        # Group consecutive mid-black runs
-        runs: list[tuple[int, int]] = []
-        s = e = mid_blacks[0]
-        for f in mid_blacks[1:]:
-            if f == e + 1:
-                e = f
-            else:
-                runs.append((s, e))
-                s = e = f
-        runs.append((s, e))
-        run_strs = [
-            f"f{a}..f{b} ({format_timestamp(times[a])})" if a != b else f"f{a} ({format_timestamp(times[a])})"
-            for a, b in runs[:5]
-        ]
+    if flash_runs:
+        count = sum(1 for f in bad_black_set if any(run.start <= f <= run.end for run in flash_runs))
         findings.append(
             CheckFinding(
                 code="BLACK_FLASH",
                 category="black_frames",
                 severity="FAIL",
                 title="Mid-video black flash detected",
-                message=f"Detected {len(mid_blacks)} black frame(s) after intro: {', '.join(run_strs)}.",
-                details={
-                    "frame_count": len(mid_blacks),
-                    "runs": [{"start_frame": a, "end_frame": b, "start_tc": format_timestamp(times[a])} for a, b in runs],
-                },
+                message=f"Detected {count} abrupt black frame(s): {', '.join(map(label, flash_runs[:5]))}.",
+                details={"frame_count": count, "runs": run_details(flash_runs)},
+            )
+        )
+
+    if ending_runs:
+        run = ending_runs[0]
+        # A few stray frames are a render bug. A longer hold is probably a deliberate cut to black.
+        stray = run.duration < 0.5
+        findings.append(
+            CheckFinding(
+                code="ENDING_BLACK",
+                category="black_frames",
+                severity="FAIL" if stray else "WARN",
+                title="Stray black frames at the end" if stray else "Video cuts to black at the end",
+                message=(
+                    f"The picture cuts abruptly to black at {label(run)} for the last {run.duration:.2f}s"
+                    + (", which looks like leftover blank frames." if stray else ". Confirm this is intended.")
+                ),
+                details={"runs": run_details(ending_runs)},
             )
         )
 
@@ -595,7 +774,7 @@ def run_check(
             )
         )
 
-    if not opening_blacks and not mid_blacks and not white_flashes:
+    if "black" not in skipped and not bad_runs and not white_flashes:
         findings.append(
             CheckFinding(
                 code="NO_BLANK_FLASHES",
@@ -606,11 +785,25 @@ def run_check(
                 details={"frames_scanned": frames_scanned},
             )
         )
+    if fades:
+        note = ""
+        if fades[0].start == 0:
+            note = " The first frame is black, so choose a cover image where the platform allows it."
+        findings.append(
+            CheckFinding(
+                code="SMOOTH_FADE",
+                category="black_frames",
+                severity="PASS",
+                title="Smooth fade through black",
+                message=f"Treated as intentional: {', '.join(map(label, fades[:5]))}.{note}",
+                details={"runs": run_details(fades)},
+            )
+        )
 
     # Report frozen/static holds
     freeze_frame_set: set[int] = set()
     long_freezes: list[dict[str, Any]] = []
-    for start_f, end_f in freeze_runs:
+    for start_f, end_f in freeze_runs if "freeze" not in skipped else []:
         end_time = times[end_f + 1] if end_f + 1 < len(times) else video.duration
         dur_sec = round(end_time - times[start_f], 6)
         if dur_sec >= max_freeze_sec:
@@ -638,12 +831,12 @@ def run_check(
                 severity="FAIL",
                 title="Frozen / dead static hold detected",
                 message=(
-                    f"Frame stayed completely static longer than {max_freeze_sec:.1f}s limit: {desc}."
+                    f"Picture did not move for {max_freeze_sec:.1f}s or more: {desc}."
                 ),
                 details={"max_freeze_seconds": max_freeze_sec, "holds": long_freezes},
             )
         )
-    else:
+    elif "freeze" not in skipped:
         findings.append(
             CheckFinding(
                 code="NO_FROZEN_HOLDS",
@@ -656,8 +849,10 @@ def run_check(
         )
 
     # 3. Audio loudness & true peak checks
-    loudness, audio_findings = _check_audio(video, preset, no_audio_ok=no_audio_ok)
-    findings.extend(audio_findings)
+    loudness = None
+    if "audio" not in skipped:
+        loudness, audio_findings = _check_audio(video, preset, no_audio_ok=no_audio_ok)
+        findings.extend(audio_findings)
 
     # Select illustrations only after the scan. Always show the worst collision per zone if possible.
     def preview_indices(count: int, priority: list[int], skip_black: bool = False) -> list[int]:
@@ -681,8 +876,8 @@ def run_check(
         if hit.zone_id not in peaks or hit.edge_ratio > peaks[hit.zone_id].edge_ratio:
             peaks[hit.zone_id] = hit
     peak_indices = [h.frame for h in sorted(peaks.values(), key=lambda h: -h.edge_ratio)]
-    safe_indices = preview_indices(4, peak_indices, skip_black=True) if preset and preset.zones else []
-    priority = [0, scanned[-1], *opening_blacks[:1], *mid_blacks[:1], *white_flashes[:1]]
+    safe_indices = preview_indices(4, peak_indices, skip_black=True) if preset and preset.zones and "safe_zones" not in skipped else []
+    priority = [0, scanned[-1], *[run.start for run in bad_runs[:2]], *white_flashes[:1]]
     if long_freezes:
         mid = (long_freezes[0]["start_frame"] + long_freezes[0]["end_frame"]) / 2
         priority.append(min(scanned, key=lambda i: abs(i - mid)))
@@ -695,7 +890,8 @@ def run_check(
             zone_summaries = []
             for peak in peaks.values():
                 zone_summaries.append(
-                    f"'{peak.zone_label}' at f{peak.frame} ({format_timestamp(peak.timestamp_sec)}, edge density {peak.edge_ratio*100:.1f}%)"
+                    f"'{peak.zone_label}' at f{peak.frame} ({format_timestamp(peak.timestamp_sec)}, edge density {peak.edge_ratio*100:.1f}%"
+                    + (", compact text-like cluster)" if any(h.text_like for h in hits if h.zone_id == peak.zone_id) else ")")
                 )
             findings.append(
                 CheckFinding(
@@ -703,21 +899,13 @@ def run_check(
                     category="safe_zones",
                     severity="WARN",
                     title="Content bleeds into UI / caption safe zone",
-                    message="High-contrast content detected inside restricted zone(s): " + "; ".join(zone_summaries) + ".",
+                    message="High-contrast content detected inside restricted zone(s): " + "; ".join(zone_summaries)
+                    + ". This is a hint for visual review, not text recognition.",
                     details={
                         "preset": preset.name,
-                        "frames_checked": scanned,
+                        "frames_checked": frames_scanned,
                         "preview_frames": safe_indices,
-                        "violations": [
-                            {
-                                "zone_id": h.zone_id,
-                                "zone_label": h.zone_label,
-                                "frame": h.frame,
-                                "timestamp_tc": format_timestamp(h.timestamp_sec),
-                                "edge_pct": round(h.edge_ratio * 100.0, 2),
-                            }
-                            for h in hits
-                        ],
+                        "zones": _summarize_bleeds(hits, scanned),
                     },
                 )
             )
@@ -728,8 +916,11 @@ def run_check(
                     category="safe_zones",
                     severity="PASS",
                     title="Safe zones clear",
-                    message=f"No edge density above threshold in {frames_scanned} of {video.frame_count} frames checked.",
-                    details={"preset": preset.name, "frames_checked": scanned, "preview_frames": safe_indices},
+                    message=(
+                        f"No busy areas or text-like clusters found in {frames_scanned} of {video.frame_count} "
+                        "frames checked. Faint or very small text can be missed, so look at safe_zones.png."
+                    ),
+                    details={"preset": preset.name, "frames_checked": frames_scanned, "preview_frames": safe_indices},
                 )
             )
 
@@ -751,8 +942,10 @@ def run_check(
         if img is None:
             continue
         badges: list[tuple[str, str]] = []  # (text, kind)
-        if fidx in black_set:
+        if fidx in bad_black_set:
             badges.append(("BLACK", "fail"))
+        elif fidx in fade_set:
+            badges.append(("FADE", "neutral"))
         if fidx in freeze_frame_set:
             badges.append(("FREEZE", "warn"))
         if fidx in bleed_by_frame:
@@ -779,6 +972,7 @@ def run_check(
         fail_count=fail_count,
         warn_count=warn_count,
         loudness=loudness,
+        skipped=skipped,
     )
 
     artifacts: dict[str, str] = {
@@ -787,7 +981,7 @@ def run_check(
         "contact_sheet": str(contact_path.resolve()),
     }
 
-    if preset is not None and preset.zones:
+    if preset is not None and preset.zones and "safe_zones" not in skipped:
         safe_frames = [
             {
                 "frame": fidx,
@@ -823,6 +1017,7 @@ def run_check(
         warn_count=warn_count,
         pass_count=pass_count,
         artifacts=artifacts,
+        skipped=skipped,
     )
 
     write_check_manifest(report, out_path / "manifest.json")

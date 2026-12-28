@@ -1,6 +1,8 @@
+# A preflight guide, not a delivery-compliance check. UK broadcasters usually ask for DPP AS-11 HD
+# files (1080i/25, 10-bit 4:2:2, specific codec and metadata), which this preset does not verify.
 name: uk-broadcast-1080p50
-title: "UK Broadcast 1080p50 (EBU R95 / R128)"
-description: "UK/EBU broadcast HD delivery: 1080p50 CFR, -23 LUFS, -1.0 dBTP, EBU R95 action and title safe."
+title: "UK 1080p50 Preflight Guide (EBU R95 / R128)"
+description: "1080p50 preflight using EBU R95 safe areas and R128 loudness. Not DPP AS-11 1080i/25 compliance."
 version: 1
 
 video:
@@ -21,7 +23,7 @@ audio:
   max_true_peak_dbtp: -1.0
 
 qa:
-  max_freeze_seconds: 2.5
+  max_freeze_seconds: 4.0
   opening_black_frames: 4
 
 # https://tech.ebu.ch/docs/r/r095.pdf (page 4, note 5)

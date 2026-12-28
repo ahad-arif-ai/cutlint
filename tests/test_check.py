@@ -46,11 +46,11 @@ def test_check_catches_all_intentional_bugs(synthetic_videos: dict[str, Path], t
 
     # Safe-zone bleed should be evaluated across all non-black contact-sheet frames (consistent badges)
     bleed_finding = next(f for f in report.findings if f.code == "SAFE_ZONE_BLEED")
-    checked_frames = bleed_finding.details["frames_checked"]
-    assert len(checked_frames) >= 10
-    violated_frames = {v["frame"] for v in bleed_finding.details["violations"]}
-    # Every non-black sampled frame in buggy_9x16 has caption bleed, so all >= 9 non-black frames must flag
-    assert len(violated_frames) >= 9
+    assert bleed_finding.details["frames_checked"] == 90
+    caption = next(z for z in bleed_finding.details["zones"] if z["zone_id"] == "bottom_caption")
+    # Every non-black frame in buggy_9x16 (3..89) has caption bleed, reported as one range
+    assert caption["frames_flagged"] == 87
+    assert [(r["start_frame"], r["end_frame"]) for r in caption["ranges"]] == [(3, 89)]
 
 
 def test_ffmpeg_vfr_flag_fallback_for_ffmpeg_4(monkeypatch) -> None:

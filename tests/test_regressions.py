@@ -116,7 +116,7 @@ def test_transient_caption_is_checked_and_shown(tmp_path, start):
     report = run_check(path, tmp_path, preset=load_preset("tiktok-9x16"), strict=True)
     assert report.status == "FAIL"
     detail = next(f.details for f in report.findings if f.code == "SAFE_ZONE_BLEED")
-    assert len(detail["frames_checked"]) == 90
+    assert detail["frames_checked"] == 90
     assert any(start <= i < start + 8 for i in detail["preview_frames"])
 
 

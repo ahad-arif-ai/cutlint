@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import array
 import json
 import math
+import operator
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass, field, fields
 from functools import lru_cache
@@ -153,12 +156,41 @@ def _probe_timestamps(ffprobe: str, path: Path, fps: float) -> tuple[float, ...]
     return tuple(t - times[0] for t in times)
 
 
+def _packet_flags(ffprobe: str, path: Path, *options: str) -> list[str]:
+    proc = subprocess.run(
+        [ffprobe, "-v", "error", *options, "-select_streams", "v:0",
+         "-show_entries", "packet=flags", "-of", "default=nw=1:nk=1", str(path)],
+        capture_output=True, encoding="utf-8", errors="replace",
+    )
+    if proc.returncode or proc.stderr.strip():
+        return []
+    return proc.stdout.split()
+
+
+def _is_trimmed_not_truncated(ffprobe: str, path: Path, declared: int, decoded: int) -> bool:
+    """Tell a stream-copied trim from a damaged file when fewer frames decode than are stored.
+
+    A trim made with `-c copy` keeps the frames back to the previous keyframe and adds an edit
+    list that hides them. Every stored frame is still readable, and each visible one decodes.
+    """
+    stored = _packet_flags(ffprobe, path, "-ignore_editlist", "1")
+    if len(stored) < declared or any("C" in flags for flags in stored):
+        return False
+    visible = [flags for flags in _packet_flags(ffprobe, path) if "D" not in flags]
+    return 0 < len(visible) <= decoded
+
+
+def require_file(path: str | Path) -> Path:
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Video file not found: {p}")
+    return p
+
+
 def probe_video(path: str | Path) -> VideoInfo:
     """Inspect a video file using ffprobe."""
     _, ffprobe = check_ffmpeg_available()
-    p = Path(path)
-    if not p.exists():
-        raise FileNotFoundError(f"Video file not found: {p}")
+    p = require_file(path)
 
     cmd = [
         ffprobe,
@@ -223,7 +255,10 @@ def probe_video(path: str | Path) -> VideoInfo:
 
     frame_count = len(timestamps)
     declared = v_stream.get("nb_frames")
-    if declared and str(declared).isdigit() and int(declared) > frame_count:
+    if (
+        declared and str(declared).isdigit() and int(declared) > frame_count
+        and not _is_trimmed_not_truncated(ffprobe, p, int(declared), frame_count)
+    ):
         raise FFmpegError(f"Incomplete video '{p.name}': decoded {frame_count} of {declared} frames.")
     if duration <= 0:
         duration = timestamps[-1] + 1 / fps
@@ -379,6 +414,30 @@ def extract_frames_by_indices(
     return dict(zip(indices, images))
 
 
+def iter_selected_frames(
+    path: str | Path,
+    ranges: list[tuple[int, int, int]],
+    sample_fps: float | None,
+    width: int,
+    height: int,
+) -> Iterator[Image.Image]:
+    """Yield frames from ascending (first, last, step) ranges on the same timeline as the scan."""
+    prefix = f"setpts=PTS-STARTPTS,fps={sample_fps:.9f}," if sample_fps else ""
+    # Windows limits a command line to about 32,000 characters.
+    for i in range(0, len(ranges), 300):
+        batch = ranges[i:i + 300]
+        chosen = "+".join(
+            f"eq(n,{a})" if a == b else f"between(n,{a},{b})*not(mod(n-{a},{step}))" for a, b, step in batch
+        )
+        expected = sum((b - a) // step + 1 for a, b, step in batch)
+        count = 0
+        for img in _rgb_frames(path, f"{prefix}select='{chosen}',scale={width}:{height}:flags=bilinear", width, height):
+            count += 1
+            yield img
+        if count != expected:
+            raise FFmpegError(f"Incomplete extraction from '{Path(path).name}': got {count} of {expected} frames.")
+
+
 def measure_audio_loudness(path: str | Path) -> LoudnessResult:
     """Measure EBU R128 integrated loudness (LUFS), LRA (LU), and true peak (dBTP)."""
     ffmpeg, _ = check_ffmpeg_available()
@@ -433,6 +492,34 @@ def measure_audio_loudness(path: str | Path) -> LoudnessResult:
         true_peak_dbtp=true_peak,
         raw_summary=summary_block.strip(),
     )
+
+
+def measure_audio_windows(path: str | Path, window_sec: float) -> list[float]:
+    """Return the RMS level in dBFS of each short window of the first audio track, mixed to mono."""
+    ffmpeg, _ = check_ffmpeg_available()
+    rate = 8000
+    cmd = [
+        ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
+        "-i", str(path), "-map", "0:a:0", "-vn",
+        # Keep a late-starting track at its real position on the timeline.
+        "-af", f"aresample={rate}:async=1:first_pts=0", "-ac", "1", "-f", "s16le", "-",
+    ]
+    size = round(rate * window_sec) * 2
+    levels: list[float] = []
+    with tempfile.TemporaryFile() as log, subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=log) as proc:
+        assert proc.stdout is not None
+        while chunk := proc.stdout.read(size):
+            samples = array.array("h", chunk[:len(chunk) & ~1])
+            if sys.byteorder == "big":
+                samples.byteswap()
+            power = sum(map(operator.mul, samples, samples)) / max(1, len(samples))
+            levels.append(10 * math.log10(power / 32768**2) if power else -120.0)
+        status = proc.wait()
+        log.seek(0)
+        diagnostic = log.read(1024).decode("utf-8", errors="replace").strip()
+    if status or diagnostic:
+        raise FFmpegError(f"Cannot decode audio in '{Path(path).name}' ({status}): {diagnostic}")
+    return levels
 
 
 def format_timestamp(seconds: float) -> str:

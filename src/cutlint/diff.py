@@ -2,22 +2,44 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
 from itertools import zip_longest
 from pathlib import Path
+from typing import Callable, Iterator
 
-from PIL import Image, ImageChops, ImageFilter
+from PIL import Image, ImageChops, ImageFilter, ImageStat
 
+from cutlint.audio_diff import AudioDiff, compare_audio
 from cutlint.ffmpeg import (
     VideoInfo,
     compute_scaled_size,
     extract_frames_by_indices,
     format_timestamp,
     iter_proxy_frames,
+    iter_selected_frames,
     probe_video,
+    require_file,
 )
+from cutlint.pixels import channel_max, spread_5x5
 from cutlint.render.diff_strip import render_diff_strips
-from cutlint.reports import write_diff_manifest, write_diff_summary
+from cutlint.reports import clear_artifacts, write_diff_manifest, write_diff_summary
+
+
+# Limits measured against H.264, H.265 and VP9 re-encodes, and scaled by --noise-floor (default 16).
+COLOR_FLOOR_SCALE = 1.5   # 24/255 in one colour channel
+TONE_FLOOR_SCALE = 0.75   # 12/255 average shift of a frame region
+TONE_MIN_AREA = 0.02
+DRIFT_FLOOR_SCALE = 0.25  # 4/255 average shift of the whole frame
+DETAIL_FLOOR_SCALE = 2.5  # 40/255 inside a small cluster
+DETAIL_MIN_PIXELS = 12
+DETAIL_DENSITY = 0.45
+DETAIL_MIN_SHARE = 0.25
+DETAIL_MIN_FRAMES = 3
+DETAIL_CHECKS_PER_SEC = 8
+SCAN_MAX_SIDE = 640
+
+DIFF_ARTIFACTS = ("diff_manifest.json", "summary.md", "diff_strips.png")
 
 
 @dataclass(slots=True)
@@ -29,6 +51,8 @@ class FrameDiffMetric:
     max_diff: int
     changed: bool
     bbox_norm: tuple[float, float, float, float] | None = None
+    detected_by: tuple[str, ...] = ()
+    suspect: bool = False  # Needs a closer look for a small edit.
 
 
 @dataclass(slots=True)
@@ -44,6 +68,7 @@ class ChangeSegment:
     peak_max_diff: int
     frame_count: int
     bbox_norm: tuple[float, float, float, float] | None = None
+    detected_by: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -66,6 +91,7 @@ class DiffReport:
     unmatched_frames: int
     sampled: bool
     metadata_changes: list[str]
+    audio: AudioDiff
     noise_floor: int
     area_threshold: float
     segments: list[ChangeSegment]
@@ -73,52 +99,193 @@ class DiffReport:
     artifacts: dict[str, str]
 
 
+def _hot(diff: Image.Image, floor: float) -> Image.Image:
+    return diff.point([255 if v > floor else 0 for v in range(256)] * len(diff.getbands()))
+
+
+def _magnitude(signed: Image.Image) -> Image.Image:
+    """Turn a difference stored around 128 into its absolute size."""
+    return signed.point([abs(v - 128) for v in range(256)] * len(signed.getbands()))
+
+
+def _bbox_norm(mask: Image.Image) -> tuple[float, float, float, float] | None:
+    box = mask.getbbox()
+    if not box:
+        return None
+    w, h = mask.size
+    return (round(box[0] / w, 4), round(box[1] / h, 4), round(box[2] / w, 4), round(box[3] / h, 4))
+
+
+def _local_contrast(img: Image.Image) -> Image.Image:
+    return channel_max(ImageChops.difference(
+        spread_5x5(img, ImageChops.lighter), spread_5x5(img, ImageChops.darker)
+    ))
+
+
+def _find_detail_change(
+    img_a: Image.Image, img_b: Image.Image, floor: float
+) -> tuple[int, int, tuple[float, float, float, float]] | None:
+    """Return (pixels, peak, bbox) for dense, crisp changes such as one edited character, or None.
+
+    Compression error is scattered, and small next to the contrast of the edge that caused it.
+    A changed glyph is a tight cluster whose difference is comparable with that contrast.
+    """
+    # Eight bits cannot hold a full signed difference, and white text on a dark card needs one.
+    halves = ImageChops.subtract(img_b, img_a, scale=2, offset=128)
+    diff = channel_max(_magnitude(halves.filter(ImageFilter.GaussianBlur(radius=0.8))))
+    diff = diff.point([min(255, v * 2) for v in range(256)])
+    hot = _hot(diff, floor)
+    if hot.histogram()[255] < DETAIL_MIN_PIXELS:
+        return None
+    window = ImageFilter.BoxBlur(2)
+    candidates = _hot(hot.filter(window), 255 * DETAIL_DENSITY).getbbox()
+    if not candidates:
+        return None
+    # The contrast filters are slow, so only run them around the candidates.
+    w, h = diff.size
+    x0, y0 = max(0, candidates[0] - 8), max(0, candidates[1] - 8)
+    crop = (x0, y0, min(w, candidates[2] + 8), min(h, candidates[3] + 8))
+    diff, hot = diff.crop(crop), hot.crop(crop)
+    contrast = ImageChops.lighter(_local_contrast(img_a.crop(crop)), _local_contrast(img_b.crop(crop)))
+    strong = ImageChops.subtract(diff, contrast.point([v // 2 for v in range(256)]))
+    hot = ImageChops.multiply(hot, _hot(strong, 0))
+    dense = _hot(hot.filter(window), 255 * DETAIL_DENSITY)
+    # Grow back to the whole 5px window that was dense, then keep the changed pixels in it.
+    mask = ImageChops.multiply(hot, spread_5x5(dense, ImageChops.lighter))
+    kept = mask.histogram()[255]
+    # Clusters that merely stand among similar speckle everywhere are texture noise.
+    if not kept or kept < hot.histogram()[255] * DETAIL_MIN_SHARE:
+        return None
+    box = mask.getbbox()
+    bbox = (round((x0 + box[0]) / w, 4), round((y0 + box[1]) / h, 4),
+            round((x0 + box[2]) / w, 4), round((y0 + box[3]) / h, 4))
+    return kept, ImageChops.multiply(diff, mask).getextrema()[1], bbox
+
+
 def _analyze_frame_pair(
     img_a: Image.Image,
     img_b: Image.Image,
     noise_floor: int,
     area_threshold: float,
-) -> tuple[float, float, int, bool, tuple[float, float, float, float] | None]:
-    """Compare two proxy frames with a 1px blur to suppress H.264 4:2:0 / block noise."""
-    blur_a = img_a.filter(ImageFilter.GaussianBlur(radius=1.0))
-    blur_b = img_b.filter(ImageFilter.GaussianBlur(radius=1.0))
-    diff_l = ImageChops.difference(blur_a, blur_b).convert("L")
-    hist = diff_l.histogram()  # 256 bins in C
+) -> tuple[float, float, int, tuple[str, ...], tuple[float, float, float, float] | None, bool]:
+    """Compare two RGB frames.
 
-    total_pixels = img_a.width * img_a.height
-    if total_pixels == 0:
-        return 0.0, 0.0, 0, False, None
+    Returns (changed_ratio, mean_diff, max_diff, detected_by, bbox, suspect). A suspect frame has a
+    small cluster of strong differences, which needs a closer look to tell from compression error.
+    """
+    # One signed difference serves every check below, because averaging and blurring are linear.
+    signed = ImageChops.subtract(img_b, img_a, scale=1, offset=128)
+    if all(low == high == 128 for low, high in signed.getextrema()):
+        return 0.0, 0.0, 0, (), None, False
 
-    changed_pixels = sum(hist[noise_floor + 1 :])
-    changed_ratio = changed_pixels / total_pixels
-    mean_diff = sum(i * c for i, c in enumerate(hist)) / total_pixels
+    found: list[str] = []
+    boxes: list[tuple[float, float, float, float] | None] = []
+    ratios: list[float] = []
 
-    max_diff = 0
-    for i in range(255, -1, -1):
-        if hist[i] > 0:
-            max_diff = i
-            break
+    # 1. Area: a small, blurred copy hides block noise. Chroma is noisier than luma, so a
+    #    single colour channel has to move further than overall brightness does.
+    size = compute_scaled_size(img_a.width, img_a.height, max_width=320, max_height=320)
+    small = signed.resize(size, Image.Resampling.BOX)
+    blurred = small.filter(ImageFilter.GaussianBlur(radius=1.0))
+    luma, color = _magnitude(blurred.convert("L")), channel_max(_magnitude(blurred))
+    area_mask = ImageChops.lighter(_hot(luma, noise_floor), _hot(color, noise_floor * COLOR_FLOOR_SCALE))
+    area_ratio = area_mask.histogram()[255] / (size[0] * size[1])
+    max_diff = color.getextrema()[1]
+    if area_ratio > 0 and area_ratio >= area_threshold or (
+        luma.getextrema()[1] >= max(36, noise_floor * 2 + 10)
+        and area_ratio >= max(0.0004, area_threshold * 0.25)
+    ):
+        found.append("area")
+        boxes.append(_bbox_norm(area_mask))
+        ratios.append(area_ratio)
 
-    # Detect either noticeable area change OR small crisp localized edit (like tiny text moving)
-    small_crisp_threshold = max(0.0004, area_threshold * 0.25)
-    is_changed = (changed_pixels > 0 and changed_ratio >= area_threshold) or (
-        max_diff >= max(36, noise_floor * 2 + 10) and changed_ratio >= small_crisp_threshold
-    )
+    # 2. Tone: block averages cancel compression noise, which leaves colour and exposure shifts.
+    grid = (32, 18) if img_a.width >= img_a.height else (18, 32)
+    tone = channel_max(_magnitude(small.resize(grid, Image.Resampling.BOX)))
+    tone_mask = _hot(tone, max(2, noise_floor * TONE_FLOOR_SCALE))
+    tone_ratio = tone_mask.histogram()[255] / (grid[0] * grid[1])
+    drift = max(abs(mean - 128) for mean in ImageStat.Stat(small).mean)
+    if tone_ratio >= TONE_MIN_AREA or drift > max(1, noise_floor * DRIFT_FLOOR_SCALE):
+        found.append("color_or_exposure")
+        if not tone_mask.getbbox():
+            # A faint shift over the whole frame need not stand out in any one block.
+            tone_mask = _hot(tone, tone.getextrema()[1] / 2)
+            tone_ratio = tone_mask.histogram()[255] / (grid[0] * grid[1])
+        boxes.append(_bbox_norm(tone_mask))
+        ratios.append(tone_ratio)
 
-    bbox_norm = None
-    if is_changed:
-        mask = diff_l.point(lambda p: 255 if p > noise_floor else 0)
-        bbox = mask.getbbox()
-        if bbox:
-            w, h = img_a.width, img_a.height
-            bbox_norm = (
-                round(bbox[0] / w, 4),
-                round(bbox[1] / h, 4),
-                round(bbox[2] / w, 4),
-                round(bbox[3] / h, 4),
-            )
+    # 3. Detail: flag anything that might be a small edit, for `_confirm_details` to examine.
+    hot = _hot(channel_max(_magnitude(signed)), min(120, max(8, noise_floor * DETAIL_FLOOR_SCALE)))
+    suspect = bool(hot.getbbox()) and hot.filter(ImageFilter.BoxBlur(1)).getextrema()[1] >= 255 * 0.5
 
-    return changed_ratio, mean_diff, max_diff, is_changed, bbox_norm
+    known = [box for box in boxes if box]
+    bbox = None
+    if known:
+        bbox = (min(b[0] for b in known), min(b[1] for b in known),
+                max(b[2] for b in known), max(b[3] for b in known))
+    return max(ratios, default=area_ratio), ImageStat.Stat(color).mean[0], max_diff, tuple(found), bbox, suspect
+
+
+def _confirm_details(
+    metrics: list[FrameDiffMetric],
+    read: Callable[[list[tuple[int, int, int]]], Iterator[tuple[Image.Image, Image.Image]]],
+    fps: float,
+    noise_floor: int,
+) -> None:
+    """Re-examine suspect frames at higher resolution and mark those with a real small edit.
+
+    An edit has to appear in the same place in two checks, because codecs often drop or smear a
+    tiny detail for a single frame.
+    """
+    runs: list[list[FrameDiffMetric]] = []
+    for prev, m in zip([None, *metrics], metrics):
+        if not m.suspect or m.changed:
+            continue
+        if runs and runs[-1][-1] is prev:
+            runs[-1].append(m)
+        else:
+            runs.append([m])
+    runs = [run for run in runs if len(run) >= min(DETAIL_MIN_FRAMES, len(metrics))]
+    if not runs:
+        return
+
+    step = max(2, round(fps / DETAIL_CHECKS_PER_SEC))
+    checks: list[list[int]] = []  # Positions inside each run.
+    ranges: list[tuple[int, int, int]] = []
+    for run in runs:
+        picks = list(range(0, len(run), step))
+        ranges.append((run[0].frame, run[picks[-1]].frame, step))
+        if picks[-1] != len(run) - 1:
+            picks.append(len(run) - 1)
+            ranges.append((run[-1].frame, run[-1].frame, 1))
+        checks.append(picks)
+
+    floor = max(8, noise_floor * DETAIL_FLOOR_SCALE)
+    images = read(ranges)
+    for run, picks in zip(runs, checks):
+        results = []
+        for _ in picks:
+            img_a, img_b = next(images)
+            hit = _find_detail_change(img_a, img_b, floor)
+            results.append(hit and (hit[0] / (img_a.width * img_a.height), hit[1], hit[2]))
+        solid = [False] * len(picks)
+        if len(picks) == 1:
+            solid[0] = bool(results[0])
+        for i in range(len(picks) - 1):
+            if results[i] and results[i + 1] and _near(results[i][2], results[i + 1][2]):
+                solid[i] = solid[i + 1] = True
+        for pos, m in enumerate(run):
+            low = min(pos // step, len(picks) - 1)
+            high = min(low + 1, len(picks) - 1)
+            i = low if pos - picks[low] <= picks[high] - pos else high  # The nearest check decides.
+            if solid[i]:
+                ratio, peak, box = results[i]
+                m.changed, m.detected_by, m.bbox_norm = True, ("small_detail",), box
+                m.changed_ratio, m.max_diff = max(m.changed_ratio, ratio), max(m.max_diff, peak)
+
+
+def _near(a: tuple[float, ...], b: tuple[float, ...], slack: float = 0.03) -> bool:
+    return (a[0] <= b[2] + slack and b[0] <= a[2] + slack and a[1] <= b[3] + slack and b[1] <= a[3] + slack)
 
 
 def _cluster_segments(metrics: list[FrameDiffMetric], max_gap: int = 1) -> list[ChangeSegment]:
@@ -151,10 +318,11 @@ def _cluster_segments(metrics: list[FrameDiffMetric], max_gap: int = 1) -> list[
                 end_sec=round(grp[-1].timestamp_sec, 4),
                 peak_frame=peak.frame,
                 peak_sec=round(peak.timestamp_sec, 4),
-                peak_changed_pct=round(peak.changed_ratio * 100.0, 2),
+                peak_changed_pct=max(0.01, round(peak.changed_ratio * 100.0, 2)),
                 peak_max_diff=peak.max_diff,
                 frame_count=len(grp),
                 bbox_norm=peak.bbox_norm,
+                detected_by=sorted({name for m in grp for name in m.detected_by}),
             )
         )
     return segments
@@ -270,11 +438,12 @@ def run_diff(
     max_strips: int = 8,
 ) -> DiffReport:
     """Compare two videos frame-by-frame and generate diff_manifest.json, summary.md, and diff_strips.png."""
-    old_info = probe_video(old_path)
-    new_info = probe_video(new_path)
-
-    out_path = Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
+    require_file(old_path)
+    require_file(new_path)
+    out_path = clear_artifacts(out_dir, DIFF_ARTIFACTS)
+    with ThreadPoolExecutor(2) as pool:
+        old_info, new_info = pool.map(probe_video, (old_path, new_path))
+    audio = compare_audio(old_path, new_path, old_info, new_info)
 
     # Native order preserves even a single-frame edit. Only normalize if the
     # timelines differ or the caller explicitly asks for a different cadence.
@@ -286,11 +455,18 @@ def run_diff(
     sample_fps = fps or min(old_info.fps, new_info.fps)
     sampled = not same_timing or sample_fps != old_info.fps
     timeline_fps = sample_fps if sampled else None
-    proxy_w, proxy_h = compute_scaled_size(new_info.width, new_info.height, max_width=320, max_height=320)
+    # Never enlarge either side: a softer, upscaled frame would look like an edit.
+    smaller = min((old_info, new_info), key=lambda v: v.width * v.height)
+    longest = max(smaller.width, smaller.height)
+
+    def size_within(limit: int) -> tuple[int, int]:
+        limit = min(limit, longest)
+        return compute_scaled_size(new_info.width, new_info.height, max_width=limit, max_height=limit)
 
     metrics: list[FrameDiffMetric] = []
-    gen_old = iter_proxy_frames(old_path, timeline_fps, proxy_w, proxy_h, timestamps=old_info.timestamps)
-    gen_new = iter_proxy_frames(new_path, timeline_fps, proxy_w, proxy_h, timestamps=new_info.timestamps)
+    scan_size = size_within(SCAN_MAX_SIDE)
+    gen_old = iter_proxy_frames(old_path, timeline_fps, *scan_size, timestamps=old_info.timestamps)
+    gen_new = iter_proxy_frames(new_path, timeline_fps, *scan_size, timestamps=new_info.timestamps)
     unmatched = 0
     extra_side = ""
     try:
@@ -302,7 +478,7 @@ def run_diff(
                 continue
             idx_a, ts_a, img_a = old_frame
             _, _, img_b = new_frame
-            changed_ratio, mean_diff, max_diff, is_changed, bbox_norm = _analyze_frame_pair(
+            changed_ratio, mean_diff, max_diff, detected_by, bbox_norm, suspect = _analyze_frame_pair(
                 img_a, img_b, noise_floor=noise_floor, area_threshold=threshold
             )
             metrics.append(
@@ -312,14 +488,27 @@ def run_diff(
                     changed_ratio=changed_ratio,
                     mean_diff=round(mean_diff, 3),
                     max_diff=max_diff,
-                    changed=is_changed,
+                    changed=bool(detected_by),
                     bbox_norm=bbox_norm,
+                    detected_by=detected_by,
+                    suspect=suspect,
                 )
             )
     finally:
         gen_old.close()
         gen_new.close()
 
+    # Half size within 1280 to 1920 pixels still resolves one character of a small caption.
+    detail_size = size_within(max(1280, min(1920, longest // 2)))
+    _confirm_details(
+        metrics,
+        lambda ranges: zip(
+            iter_selected_frames(old_path, ranges, timeline_fps, *detail_size),
+            iter_selected_frames(new_path, ranges, timeline_fps, *detail_size),
+        ),
+        sample_fps,
+        noise_floor,
+    )
     segments = _cluster_segments(metrics)
     metrics_by_frame = {m.frame: m for m in metrics}
     selected = _select_strip_frames(segments, metrics_by_frame, max_strips=max_strips)
@@ -341,7 +530,7 @@ def run_diff(
         reasons.append(f"{unmatched} unmatched {unit} in the {extra_side} video")
     if abs(duration_delta) > 0.5 / max(old_info.fps, new_info.fps):
         reasons.append(f"Duration {duration_delta:+.3f}s")
-    has_changes = changed_frames > 0 or bool(reasons)
+    has_changes = changed_frames > 0 or bool(reasons) or audio.changed
 
     disp_w, disp_h = compute_scaled_size(new_info.width, new_info.height, max_width=520, max_height=460)
     midpoint = metrics[len(metrics) // 2]
@@ -368,7 +557,8 @@ def run_diff(
         noise_floor=noise_floor,
         has_changes=has_changes,
         sampled=sampled,
-        change_reasons=reasons,
+        change_reasons=reasons + audio.changes,
+        audio_status=audio.status,
         preview_pair=preview_pair,
     )
 
@@ -393,6 +583,7 @@ def run_diff(
         sampled=sampled,
         unmatched_frames=unmatched,
         metadata_changes=reasons,
+        audio=audio,
         noise_floor=noise_floor,
         area_threshold=threshold,
         segments=segments,

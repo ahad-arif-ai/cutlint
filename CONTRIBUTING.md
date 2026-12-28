@@ -32,7 +32,7 @@ audio:
   max_true_peak_dbtp: -1.0
 
 qa:
-  max_freeze_seconds: 1.5
+  max_freeze_seconds: 2.0
   opening_black_frames: 4
 
 # Zones use normalized 0.0-1.0 coordinates from top-left

@@ -31,6 +31,7 @@ from cutlint.render.theme import (
 _FINDING_SHORT_LABELS: dict[str, str] = {
     "OPENING_BLACK_FRAME": "OPENING BLACK FRAME",
     "BLACK_FLASH": "BLACK FLASH",
+    "ENDING_BLACK": "BLACK ENDING",
     "BLANK_WHITE_FLASH": "WHITE FLASH",
     "FROZEN_HOLD": "FROZEN HOLD",
     "AUDIO_CLIPPING": "AUDIO CLIPPING",
@@ -62,6 +63,7 @@ def render_contact_sheet(
     fail_count: int,
     warn_count: int,
     loudness: LoudnessResult | None,
+    skipped: tuple[str, ...] = (),
 ) -> None:
     """Render a crisp, generously spaced labeled contact sheet sized for humans & AI vision models."""
     pad_x = 28
@@ -115,6 +117,8 @@ def render_contact_sheet(
     pill_kind = {"PASS": "pass", "WARN": "warn", "FAIL": "fail"}.get(status, "neutral")
     if status == "PASS":
         pill_text = "ALL CHECKS PASSED" if frames_scanned == video.frame_count else "SAMPLED PASS"
+        if skipped:
+            pill_text = f"PASSED · {len(skipped)} SKIPPED"
     else:
         parts = []
         if fail_count:
@@ -163,6 +167,8 @@ def render_contact_sheet(
     elif not video.has_audio:
         audio_txt = "NO AUDIO"
         audio_color = PILL_STYLES["warn"][2]
+    elif "audio" in skipped:
+        audio_txt = "NOT CHECKED"
     else:
         audio_txt = "SILENT / N/A"
         audio_color = PILL_STYLES["fail"][2]

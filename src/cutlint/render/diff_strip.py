@@ -5,10 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
 
 from cutlint import __version__
 from cutlint.ffmpeg import VideoInfo, format_timestamp
+from cutlint.pixels import channel_diff
 from cutlint.render.theme import (
     BG,
     BORDER,
@@ -77,17 +78,28 @@ def _build_heatmap_luts(noise_floor: int) -> tuple[list[int], list[int], list[in
 
 
 def make_amplified_heatmap(
-    old_img: Image.Image, new_img: Image.Image, noise_floor: int = 16
+    old_img: Image.Image, new_img: Image.Image, noise_floor: int = 16, *, changed: bool = True
 ) -> Image.Image:
-    """Create a dimmed-context + amplified editorial change heatmap purely in Pillow."""
+    """Create a dimmed-context + amplified editorial change heatmap purely in Pillow.
+
+    The diff engine decides `changed`. A matching frame is never highlighted, and a changed frame
+    always is, so the heatmap cannot contradict the verdict.
+    """
     # Dim and desaturate the "After" frame so changed hotspots have immediate spatial context
     bg_gray = new_img.convert("L").convert("RGB")
     bg_dim = ImageEnhance.Brightness(bg_gray).enhance(0.42).convert("RGBA")
 
+    if not changed:
+        return bg_dim.convert("RGB")
+
     # Compute blurred diff to suppress H.264 compression speckles
     blur_a = old_img.filter(ImageFilter.GaussianBlur(radius=1.0))
     blur_b = new_img.filter(ImageFilter.GaussianBlur(radius=1.0))
-    diff_l = ImageChops.difference(blur_a, blur_b).convert("L")
+    diff_l = channel_diff(blur_a, blur_b)
+    peak = diff_l.getextrema()[1]
+    if peak <= noise_floor * 1.5:
+        # A faint overall shift can sit below the per-pixel floor. Show it anyway.
+        noise_floor = peak // 2
 
     # Slight dilation (MaxFilter(3)) so crisp 1px text shifts read clearly at thumbnail scale
     diff_vis = diff_l.filter(ImageFilter.MaxFilter(3))
@@ -132,6 +144,7 @@ def render_diff_strips(
     has_changes: bool,
     sampled: bool,
     change_reasons: list[str],
+    audio_status: str,
     preview_pair: tuple[Image.Image | None, Image.Image | None, int, float] | None = None,
 ) -> None:
     """Render `diff_strips.png` showing changed moments as Before | After | Amplified Change Heatmap."""
@@ -179,12 +192,14 @@ def render_diff_strips(
     draw = ImageDraw.Draw(canvas)
 
     unit = "samples" if sampled else "frames"
-    if change_reasons:
+    if audio_status == "CHANGED" and not rows:
+        pill_text = "AUDIO CHANGED"
+    elif change_reasons:
         pill_text = "VIDEO CHANGED"
     elif has_changes:
         pill_text = f"{len(rows)} MOMENT{'S' if len(rows) != 1 else ''} CHANGED"
     else:
-        pill_text = "SAMPLES MATCH" if sampled else "NO VISUAL DIFF"
+        pill_text = "SAMPLES MATCH" if sampled else "NO DIFF FOUND"
     pill_kind = "warn" if has_changes else "pass"
 
     coverage = f"{frames_compared} {unit} @ {sample_fps:g} fps ({changed_frames} changed)"
@@ -221,7 +236,10 @@ def render_diff_strips(
             draw,
             pad_x + 16,
             y + banner_h // 2,
-            " / ".join(change_reasons) or f"{frames_compared} {unit} matched within the configured thresholds.",
+            " / ".join(change_reasons) or (
+                f"{frames_compared} {unit} matched within the configured thresholds."
+                + (" Audio matched too." if audio_status == "MATCH" else " Neither video has audio.")
+            ),
             msg_font,
             (255, 210, 105) if has_changes else (126, 231, 135),
         )
@@ -230,7 +248,7 @@ def render_diff_strips(
         if preview_pair and preview_pair[0] is not None and preview_pair[1] is not None:
             old_p = preview_pair[0].resize((fw, fh), Image.Resampling.LANCZOS)
             new_p = preview_pair[1].resize((fw, fh), Image.Resampling.LANCZOS)
-            heat_p = make_amplified_heatmap(old_p, new_p, noise_floor=noise_floor)
+            heat_p = make_amplified_heatmap(old_p, new_p, noise_floor=noise_floor, changed=False)
             mid_f, mid_ts = preview_pair[2], preview_pair[3]
 
             draw.rounded_rectangle(
@@ -343,7 +361,7 @@ def render_diff_strips(
             y += card_h + row_gap
 
     # Footer with subtle heatmap legend
-    left_foot = f"cutlint v{__version__}  ·  noise floor {noise_floor}/255  ·  blurred 1px to ignore H.264 re-encode artifacts"
+    left_foot = f"cutlint v{__version__}  ·  noise floor {noise_floor}/255  ·  changes below the thresholds are not highlighted"
     right_foot = "Heatmap: dim = unchanged  |  gold -> coral -> white = change intensity"
     draw_footer(draw, canvas_w, canvas_h, left_foot, right_foot, pad_x=pad_x)
 

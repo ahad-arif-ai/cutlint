@@ -10,7 +10,7 @@ from pathlib import Path
 from PIL import UnidentifiedImageError
 
 from cutlint import __version__
-from cutlint.check import run_check
+from cutlint.check import CHECK_NAMES, run_check
 from cutlint.compare import run_compare
 from cutlint.diff import run_diff
 from cutlint.ffmpeg import FFmpegError
@@ -27,6 +27,16 @@ def _safe_console_encoding() -> None:
                 reconf(errors="replace")
             except Exception:
                 pass
+
+
+def _parse_skip(value: str) -> tuple[str, ...]:
+    names = tuple(part.strip().lower().replace("-", "_") for part in value.split(",") if part.strip())
+    unknown = [name for name in names if name not in CHECK_NAMES]
+    if unknown or not names:
+        raise argparse.ArgumentTypeError(
+            f"unknown check '{', '.join(unknown)}' (choose from {', '.join(CHECK_NAMES)})"
+        )
+    return names
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -46,7 +56,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "diff",
         help="Compare two video versions frame-by-frame and render changed moments.",
         description=(
-            "Compare two versions of a video frame-by-frame (tolerating H.264 re-encode noise "
+            "Compare the picture and audio of two versions of a video (tolerating re-encode noise "
             "and minor VFR timing jitter). Writes diff_manifest.json, summary.md, and diff_strips.png."
         ),
     )
@@ -67,13 +77,16 @@ def _build_parser() -> argparse.ArgumentParser:
         "--threshold",
         type=float,
         default=0.002,
-        help="Minimum fraction of pixels changed per frame (default: 0.002 = 0.2%%).",
+        help=(
+            "Minimum fraction of pixels changed per frame (default: 0.002 = 0.2%%). "
+            "Small crisp edits and overall colour shifts are reported below it."
+        ),
     )
     p_diff.add_argument(
         "--noise-floor",
         type=int,
         default=16,
-        help="Per-pixel luminance delta floor (0-255) to ignore compression noise (default: 16).",
+        help="Per-pixel difference (0-255) treated as compression noise. Scales every picture check (default: 16).",
     )
     p_diff.add_argument(
         "--max-strips",
@@ -122,6 +135,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "--no-audio-ok",
         action="store_true",
         help="Allow videos with no audio track without failing.",
+    )
+
+    p_check.add_argument(
+        "--skip",
+        type=_parse_skip,
+        default=(),
+        metavar="CHECKS",
+        help=f"Comma-separated checks to turn off: {', '.join(CHECK_NAMES)}.",
     )
 
     # 3. cutlint compare
@@ -197,8 +218,8 @@ def _cmd_diff(args: argparse.Namespace) -> int:
                 f"across {len(report.segments)} segment(s)."
             )
         else:
-            print(f"[CHANGED] {report.frames_compared} matching {unit} in the shared timeline.")
-        for reason in report.metadata_changes:
+            print(f"[CHANGED] Picture matches in all {report.frames_compared} compared {unit}.")
+        for reason in report.metadata_changes + report.audio.changes:
             print(f"  - {reason}")
         prefix = "s" if report.sampled else "f"
         for seg in report.segments[:6]:
@@ -208,7 +229,8 @@ def _cmd_diff(args: argparse.Namespace) -> int:
             )
     else:
         label = "SAMPLES MATCH" if report.sampled else "IDENTICAL"
-        print(f"[{label}] {report.frames_compared} {unit} matched within configured thresholds.")
+        print(f"[{label}] {report.frames_compared} {unit} matched within configured thresholds. "
+              + ("Audio matched." if report.audio.status == "MATCH" else "Neither video has audio."))
     print(f"Artifacts saved to: {Path(args.out).resolve()}")
     if report.has_changes and not args.exit_zero:
         return 1
@@ -226,12 +248,15 @@ def _cmd_check(args: argparse.Namespace) -> int:
         strict=args.strict,
         no_audio_ok=args.no_audio_ok,
         fps=args.fps,
+        skip=args.skip,
     )
     print(
         f"[{report.status}] {Path(report.video.path).name} "
         f"({report.fail_count} fail, {report.warn_count} warn, {report.pass_count} pass)"
     )
     print(f"Coverage: {report.frames_scanned}/{report.video.frame_count} source frames checked.")
+    if report.skipped:
+        print(f"Skipped by request: {', '.join(report.skipped)}.")
     if report.status == "FAIL" and not report.fail_count:
         print("Strict mode treats warnings as failures.")
     for f in report.findings:
@@ -258,7 +283,10 @@ def _cmd_compare(args: argparse.Namespace) -> int:
 
 def _cmd_presets(args: argparse.Namespace) -> int:
     if args.presets_action == "list":
-        presets = list_presets()
+        warnings: list[str] = []
+        presets = list_presets(warnings)
+        for warning in warnings:
+            print(f"cutlint warning: {warning}", file=sys.stderr)
         if not presets:
             print("No presets found.")
             return 0

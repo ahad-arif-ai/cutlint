@@ -21,7 +21,7 @@ audio:
   max_true_peak_dbtp: -2.0
 
 qa:
-  max_freeze_seconds: 2.5
+  max_freeze_seconds: 4.0
   opening_black_frames: 4
 
 # SMPTE ST 2046-1 (2019) safe areas (normalized 0.0-1.0, origin top-left)
