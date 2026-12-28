@@ -41,6 +41,7 @@ _FINDING_SHORT_LABELS: dict[str, str] = {
     "SAFE_ZONE_BLEED": "SAFE-ZONE BLEED",
     "VFR_DETECTED": "VFR TIMING",
     "ASPECT_RATIO_MISMATCH": "ASPECT MISMATCH",
+    "RESOLUTION_MISMATCH": "RESOLUTION",
     "FPS_MISMATCH": "FPS MISMATCH",
     "FPS_TOO_LOW": "LOW FPS",
     "FPS_TOO_HIGH": "HIGH FPS",
@@ -55,6 +56,7 @@ def render_contact_sheet(
     video: VideoInfo,
     preset: Preset | None,
     items: list[dict[str, Any]],
+    frames_scanned: int,
     findings: list[Any] | None = None,
     status: str,
     fail_count: int,
@@ -93,7 +95,7 @@ def render_contact_sheet(
 
     card_w = tile_w + card_pad * 2
     card_h = tile_h + card_pad + caption_h
-    canvas_w = pad_x * 2 + cols * card_w + (cols - 1) * gap_x
+    canvas_w = max(920, pad_x * 2 + cols * card_w + (cols - 1) * gap_x)
     canvas_h = (
         header_h
         + 16
@@ -112,7 +114,7 @@ def render_contact_sheet(
 
     pill_kind = {"PASS": "pass", "WARN": "warn", "FAIL": "fail"}.get(status, "neutral")
     if status == "PASS":
-        pill_text = "ALL CHECKS PASSED"
+        pill_text = "ALL CHECKS PASSED" if frames_scanned == video.frame_count else "SAMPLED PASS"
     else:
         parts = []
         if fail_count:
@@ -120,6 +122,8 @@ def render_contact_sheet(
         if warn_count:
             parts.append(f"{warn_count} WARN")
         pill_text = " · ".join(parts) or status
+        if status == "FAIL" and not fail_count:
+            pill_text = f"STRICT FAIL · {pill_text}"
 
     file_name = Path(video.path).name
     preset_lbl = preset.name if preset else "generic"
@@ -167,7 +171,7 @@ def render_contact_sheet(
         ("VIDEO", f"{video.codec} · {video.pix_fmt}", TEXT),
         ("RATE", f"{video.fps} fps" + (" (VFR)" if video.is_vfr else " CFR"), PILL_STYLES["warn"][2] if video.is_vfr else TEXT),
         ("AUDIO", audio_txt, audio_color),
-        ("FRAMES", f"{len(items)} sampled", TEXT),
+        ("FRAMES", f"{frames_scanned}/{video.frame_count} checked", TEXT),
     ]
     chip_k_font = load_font(11, bold=True, mono=True)
     chip_v_font = load_font(12, mono=True)

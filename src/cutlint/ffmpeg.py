@@ -7,9 +7,11 @@ import math
 import re
 import shutil
 import subprocess
-from dataclasses import asdict, dataclass
+import tempfile
+from dataclasses import dataclass, field, fields
 from functools import lru_cache
 from pathlib import Path
+from statistics import median
 from typing import Iterator
 
 from PIL import Image
@@ -39,6 +41,12 @@ class VideoInfo:
     audio_sample_rate: int | None
     audio_channels: int | None
     bit_rate: int | None
+    stored_width: int = 0
+    stored_height: int = 0
+    rotation: int = 0
+    irregular_intervals: int = 0
+    first_irregular_frame: int | None = None
+    timestamps: tuple[float, ...] = field(default=(), repr=False)
 
     @property
     def aspect_ratio_float(self) -> float:
@@ -66,7 +74,7 @@ class VideoInfo:
         return f"{rw}:{rh}"
 
     def to_dict(self) -> dict:
-        d = asdict(self)
+        d = {f.name: getattr(self, f.name) for f in fields(self) if f.name != "timestamps"}
         d["aspect_label"] = self.aspect_label
         return d
 
@@ -123,6 +131,28 @@ def _parse_rate(rate_str: str | None) -> float:
         return 0.0
 
 
+def _probe_timestamps(ffprobe: str, path: Path, fps: float) -> tuple[float, ...]:
+    """Decode the primary video stream in presentation order, retaining only frame times."""
+    proc = subprocess.run(
+        [ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
+         "frame=best_effort_timestamp_time", "-of", "default=nw=1", str(path)],
+        capture_output=True, encoding="utf-8", errors="replace",
+    )
+    if proc.returncode or proc.stderr.strip():
+        raise FFmpegError(f"Cannot decode '{path.name}': {proc.stderr.strip()[:600]}")
+    times = []
+    for line in proc.stdout.splitlines():
+        if line.startswith("best_effort_timestamp_time="):
+            value = line.split("=", 1)[1]
+            if value == "N/A":
+                times.append(times[-1] + 1 / fps if times else 0.0)
+            else:
+                times.append(float(value))
+    if not times:
+        raise FFmpegError(f"No decodable video frames in '{path.name}'.")
+    return tuple(t - times[0] for t in times)
+
+
 def probe_video(path: str | Path) -> VideoInfo:
     """Inspect a video file using ffprobe."""
     _, ffprobe = check_ffmpeg_available()
@@ -140,7 +170,7 @@ def probe_video(path: str | Path) -> VideoInfo:
         "-show_streams",
         str(p),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
     if proc.returncode != 0:
         err = proc.stderr.strip() or "unknown ffprobe error"
         raise FFmpegError(f"ffprobe failed on '{p.name}': {err}")
@@ -164,14 +194,25 @@ def probe_video(path: str | Path) -> VideoInfo:
     if width <= 0 or height <= 0:
         raise FFmpegError(f"Invalid video dimensions ({width}x{height}) in '{p.name}'.")
 
+    stored_width, stored_height = width, height
+    rotation = next((d["rotation"] for d in v_stream.get("side_data_list", []) if "rotation" in d),
+                    v_stream.get("tags", {}).get("rotate", 0))
+    rotation = round(float(rotation)) % 360
+    if rotation in (90, 270):
+        width, height = height, width
+
     r_fps = _parse_rate(v_stream.get("r_frame_rate"))
     avg_fps = _parse_rate(v_stream.get("avg_frame_rate"))
     fps = avg_fps if avg_fps > 0 else (r_fps if r_fps > 0 else 30.0)
 
-    is_vfr = False
-    if r_fps > 0 and avg_fps > 0:
-        if abs(r_fps - avg_fps) / max(r_fps, 1.0) > 0.03:
-            is_vfr = True
+    timestamps = _probe_timestamps(ffprobe, p, fps)
+    intervals = [b - a for a, b in zip(timestamps, timestamps[1:])]
+    # Allow adjacent time-base ticks (e.g. 33/34 ms in Matroska), but catch one dropped frame.
+    tick = _parse_rate(v_stream.get("time_base"))
+    period = median(intervals) if intervals else 1 / fps
+    tolerance = max(tick + 0.000002, period * 0.01)
+    irregular = [i for i, dt in enumerate(intervals, start=1) if dt <= 0 or abs(dt - period) > tolerance]
+    is_vfr = bool(irregular)
 
     # Duration: prefer stream duration, fall back to container format duration
     dur_raw = v_stream.get("duration") or fmt.get("duration") or 0.0
@@ -180,13 +221,12 @@ def probe_video(path: str | Path) -> VideoInfo:
     except (TypeError, ValueError):
         duration = 0.0
 
-    nb_frames_raw = v_stream.get("nb_frames")
-    if nb_frames_raw and str(nb_frames_raw).isdigit():
-        frame_count = int(nb_frames_raw)
-    elif duration > 0 and fps > 0:
-        frame_count = max(1, int(round(duration * fps)))
-    else:
-        frame_count = 0
+    frame_count = len(timestamps)
+    declared = v_stream.get("nb_frames")
+    if declared and str(declared).isdigit() and int(declared) > frame_count:
+        raise FFmpegError(f"Incomplete video '{p.name}': decoded {frame_count} of {declared} frames.")
+    if duration <= 0:
+        duration = timestamps[-1] + 1 / fps
 
     bit_rate_raw = fmt.get("bit_rate") or v_stream.get("bit_rate")
     bit_rate = int(bit_rate_raw) if bit_rate_raw and str(bit_rate_raw).isdigit() else None
@@ -215,6 +255,12 @@ def probe_video(path: str | Path) -> VideoInfo:
         audio_sample_rate=audio_sample_rate,
         audio_channels=int(a_stream.get("channels")) if a_stream and a_stream.get("channels") else None,
         bit_rate=bit_rate,
+        stored_width=stored_width,
+        stored_height=stored_height,
+        rotation=rotation,
+        irregular_intervals=len(irregular),
+        first_irregular_frame=irregular[0] if irregular else None,
+        timestamps=timestamps,
     )
 
 
@@ -230,73 +276,63 @@ def compute_scaled_size(
     return w, h
 
 
+def _rgb_frames(path: str | Path, vf: str, width: int, height: int) -> Iterator[Image.Image]:
+    """Only a consumer closing early may cancel decoding. Normal EOF must be verified."""
+    ffmpeg, _ = check_ffmpeg_available()
+    mode = get_vfr_mode_args(ffmpeg)
+    if mode[0] == "-fps_mode":
+        mode = ("-fps_mode", "passthrough")
+    cmd = [
+        ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
+        "-i", str(path), "-map", "0:v:0", "-vf", vf, *mode,
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+    ]
+    size = width * height * 3
+    # A separate file avoids a full stderr pipe blocking the stdout reader.
+    with tempfile.TemporaryFile() as log, subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=log) as proc:
+        assert proc.stdout is not None
+        try:
+            while chunk := proc.stdout.read(size):
+                if len(chunk) != size:
+                    raise FFmpegError(f"Incomplete RGB frame in '{Path(path).name}'.")
+                yield Image.frombytes("RGB", (width, height), chunk)
+            status = proc.wait()
+            log.seek(0)
+            diagnostic = log.read(1024).decode("utf-8", errors="replace").strip()
+            if status or diagnostic:
+                raise FFmpegError(f"FFmpeg failed on '{Path(path).name}' ({status}): {diagnostic}")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
 def iter_proxy_frames(
     path: str | Path,
-    sample_fps: float,
+    sample_fps: float | None,
     width: int,
     height: int,
     max_frames: int | None = None,
+    *,
+    timestamps: tuple[float, ...] = (),
 ) -> Iterator[tuple[int, float, Image.Image]]:
-    """Stream CFR-normalized RGB frames from a video using a single FFmpeg pipe.
-
-    Yields (frame_index, timestamp_seconds, PIL.Image).
-    """
-    ffmpeg, _ = check_ffmpeg_available()
-    vf = f"fps={sample_fps:.6f},scale={width}:{height}:flags=bilinear,setpts=PTS-STARTPTS"
-    cmd = [
-        ffmpeg,
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-i",
-        str(path),
-        "-an",
-        "-sn",
-        "-dn",
-        "-vf",
-        vf,
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "-",
-    ]
-    frame_bytes = width * height * 3
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    assert proc.stdout is not None
-    idx = 0
+    """Use native frame order when sample_fps is None, otherwise a shared CFR timeline."""
+    prefix = f"setpts=PTS-STARTPTS,fps={sample_fps:.9f}," if sample_fps else ""
+    vf = f"{prefix}scale={width}:{height}:flags=bilinear"
+    frames = _rgb_frames(path, vf, width, height)
+    count = 0
     try:
-        while True:
-            if max_frames is not None and idx >= max_frames:
-                break
-            chunk = proc.stdout.read(frame_bytes)
-            if len(chunk) < frame_bytes:
-                break
-            img = Image.frombytes("RGB", (width, height), chunk)
-            yield idx, idx / sample_fps, img
-            idx += 1
+        for idx, img in enumerate(frames):
+            if sample_fps is None and idx >= len(timestamps):
+                raise FFmpegError(f"Unexpected extra frame in '{Path(path).name}'.")
+            count += 1
+            yield idx, idx / sample_fps if sample_fps else timestamps[idx], img
+            if max_frames is not None and count >= max_frames:
+                return
     finally:
-        try:
-            proc.stdout.close()
-        except Exception:
-            pass
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-        stderr_out = b""
-        if proc.stderr is not None:
-            try:
-                stderr_out = proc.stderr.read()
-                proc.stderr.close()
-            except Exception:
-                pass
-        if idx == 0 and proc.returncode not in (0, None, -15, 1):
-            msg = stderr_out.decode("utf-8", errors="replace").strip()
-            raise FFmpegError(f"FFmpeg frame stream failed for '{Path(path).name}': {msg}")
+        frames.close()
+    if not count or (sample_fps is None and count != len(timestamps)):
+        raise FFmpegError(f"Incomplete scan of '{Path(path).name}' ({count} frames).")
 
 
 @lru_cache(maxsize=4)
@@ -322,71 +358,25 @@ def get_vfr_mode_args(ffmpeg_bin: str) -> tuple[str, ...]:
 def extract_frames_by_indices(
     path: str | Path,
     frame_indices: list[int],
-    sample_fps: float,
+    sample_fps: float | None,
     out_width: int,
     out_height: int,
 ) -> dict[int, Image.Image]:
-    """Extract specific frame indices from the exact same `fps=<sample_fps>` timeline.
-
-    Guarantees 1-to-1 alignment between scan-pass indices and rendered PNG frames.
-    """
+    """Extract indices on the same native or CFR timeline as the scan."""
     if not frame_indices:
         return {}
-    ffmpeg, _ = check_ffmpeg_available()
-    unique_sorted = sorted(set(i for i in frame_indices if i >= 0))
-    select_expr = "+".join(f"eq(n,{i})" for i in unique_sorted)
-    vf = (
-        f"fps={sample_fps:.6f},"
-        f"select='{select_expr}',"
-        f"scale={out_width}:{out_height}:flags=lanczos"
-    )
-    cmd = [
-        ffmpeg,
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-i",
-        str(path),
-        "-an",
-        "-sn",
-        "-dn",
-        "-vf",
-        vf,
-        *get_vfr_mode_args(ffmpeg),
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "-",
-    ]
-    frame_bytes = out_width * out_height * 3
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    assert proc.stdout is not None
-    results: dict[int, Image.Image] = {}
-    try:
-        for target_idx in unique_sorted:
-            chunk = proc.stdout.read(frame_bytes)
-            if len(chunk) < frame_bytes:
-                break
-            results[target_idx] = Image.frombytes("RGB", (out_width, out_height), chunk)
-    finally:
-        try:
-            proc.stdout.close()
-        except Exception:
-            pass
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-        if proc.stderr is not None:
-            try:
-                proc.stderr.close()
-            except Exception:
-                pass
-    return results
+    indices = sorted(set(frame_indices))
+    if indices[0] < 0:
+        raise ValueError("Frame indices cannot be negative.")
+    select_expr = "+".join(f"eq(n,{i})" for i in indices)
+    prefix = f"setpts=PTS-STARTPTS,fps={sample_fps:.9f}," if sample_fps else ""
+    vf = f"{prefix}select='{select_expr}',scale={out_width}:{out_height}:flags=lanczos"
+    images = list(_rgb_frames(path, vf, out_width, out_height))
+    if len(images) != len(indices):
+        raise FFmpegError(
+            f"Incomplete extraction from '{Path(path).name}': got {len(images)} of {len(indices)} requested frames."
+        )
+    return dict(zip(indices, images))
 
 
 def measure_audio_loudness(path: str | Path) -> LoudnessResult:
@@ -396,8 +386,10 @@ def measure_audio_loudness(path: str | Path) -> LoudnessResult:
         ffmpeg,
         "-hide_banner",
         "-nostats",
+        "-xerror",
         "-i",
         str(path),
+        "-map", "0:a:0",
         "-vn",
         "-af",
         "ebur128=peak=true:framelog=quiet",
@@ -405,9 +397,9 @@ def measure_audio_loudness(path: str | Path) -> LoudnessResult:
         "null",
         "-",
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
     stderr = proc.stderr or ""
-    if proc.returncode != 0 and "Summary:" not in stderr:
+    if proc.returncode != 0 or "Summary:" not in stderr:
         raise FFmpegError(
             f"FFmpeg audio loudness analysis failed for '{Path(path).name}': {stderr.strip()}"
         )

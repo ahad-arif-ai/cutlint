@@ -261,6 +261,9 @@ def draw_footer(
 
     f = load_font(11, mono=True)
     cy = y0 + footer_h // 2
+    available = width - 2 * pad_x - 20
+    left_text = truncate_text(draw, left_text, f, max(0, available - measure_text(draw, right_text, f)[0]))
+    right_text = truncate_text(draw, right_text, f, max(0, available - measure_text(draw, left_text, f)[0]))
     draw_text_centered_y(draw, pad_x, cy, left_text, f, TEXT_DIM)
     draw_text_centered_y(draw, width - pad_x, cy, right_text, f, TEXT_DIM, right_align=True)
     return footer_h

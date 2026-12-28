@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from itertools import zip_longest
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageFilter
@@ -62,6 +63,9 @@ class DiffReport:
     has_changes: bool
     duration_delta_sec: float
     resolution_changed: bool
+    unmatched_frames: int
+    sampled: bool
+    metadata_changes: list[str]
     noise_floor: int
     area_threshold: float
     segments: list[ChangeSegment]
@@ -97,7 +101,7 @@ def _analyze_frame_pair(
 
     # Detect either noticeable area change OR small crisp localized edit (like tiny text moving)
     small_crisp_threshold = max(0.0004, area_threshold * 0.25)
-    is_changed = (changed_ratio >= area_threshold) or (
+    is_changed = (changed_pixels > 0 and changed_ratio >= area_threshold) or (
         max_diff >= max(36, noise_floor * 2 + 10) and changed_ratio >= small_crisp_threshold
     )
 
@@ -272,25 +276,32 @@ def run_diff(
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
-    # Pick common CFR sample rate so VFR/timing mismatches align smoothly
-    min_src_fps = min(old_info.fps or 30.0, new_info.fps or 30.0)
-    max_dur = max(old_info.duration, new_info.duration, 0.1)
-    if fps is not None and fps > 0:
-        sample_fps = float(fps)
-    elif max_dur <= 15.0:
-        sample_fps = min(round(min_src_fps, 3), 30.0)
-    else:
-        # Cap scan at ~450 frames for long clips unless user requests explicit --fps
-        sample_fps = max(1.0, min(round(min_src_fps, 3), round(450.0 / max_dur, 2)))
-
+    # Native order preserves even a single-frame edit. Only normalize if the
+    # timelines differ or the caller explicitly asks for a different cadence.
+    same_rate = old_info.fps == new_info.fps
+    same_timing = same_rate and (
+        not (old_info.is_vfr or new_info.is_vfr)
+        or old_info.timestamps == new_info.timestamps
+    )
+    sample_fps = fps or min(old_info.fps, new_info.fps)
+    sampled = not same_timing or sample_fps != old_info.fps
+    timeline_fps = sample_fps if sampled else None
     proxy_w, proxy_h = compute_scaled_size(new_info.width, new_info.height, max_width=320, max_height=320)
 
     metrics: list[FrameDiffMetric] = []
-    gen_old = iter_proxy_frames(old_path, sample_fps, proxy_w, proxy_h)
-    gen_new = iter_proxy_frames(new_path, sample_fps, proxy_w, proxy_h)
-
+    gen_old = iter_proxy_frames(old_path, timeline_fps, proxy_w, proxy_h, timestamps=old_info.timestamps)
+    gen_new = iter_proxy_frames(new_path, timeline_fps, proxy_w, proxy_h, timestamps=new_info.timestamps)
+    unmatched = 0
+    extra_side = ""
     try:
-        for (idx_a, ts_a, img_a), (_idx_b, _ts_b, img_b) in zip(gen_old, gen_new):
+        # Exhaust both streams, including errors and extra frames after the shared prefix.
+        for old_frame, new_frame in zip_longest(gen_old, gen_new):
+            if old_frame is None or new_frame is None:
+                extra_side = "new" if old_frame is None else "original"
+                unmatched += 1
+                continue
+            idx_a, ts_a, img_a = old_frame
+            _, _, img_b = new_frame
             changed_ratio, mean_diff, max_diff, is_changed, bbox_norm = _analyze_frame_pair(
                 img_a, img_b, noise_floor=noise_floor, area_threshold=threshold
             )
@@ -316,33 +327,34 @@ def run_diff(
     duration_delta = round(new_info.duration - old_info.duration, 3)
     resolution_changed = (old_info.width != new_info.width) or (old_info.height != new_info.height)
     changed_frames = sum(1 for m in metrics if m.changed)
-    has_changes = changed_frames > 0 or abs(duration_delta) > (1.5 / max(sample_fps, 1.0)) or resolution_changed
+    if same_timing:
+        # Resampling can hide or duplicate a trailing frame.
+        unmatched = abs(new_info.frame_count - old_info.frame_count)
+        extra_side = "new" if new_info.frame_count > old_info.frame_count else "original"
+    reasons = []
+    if resolution_changed:
+        reasons.append(f"Resolution {old_info.width}x{old_info.height} -> {new_info.width}x{new_info.height}")
+    if unmatched:
+        unit = "frame" if same_timing else "sample"
+        if unmatched != 1:
+            unit += "s"
+        reasons.append(f"{unmatched} unmatched {unit} in the {extra_side} video")
+    if abs(duration_delta) > 0.5 / max(old_info.fps, new_info.fps):
+        reasons.append(f"Duration {duration_delta:+.3f}s")
+    has_changes = changed_frames > 0 or bool(reasons)
 
-    # Extract crisp display-resolution frames for diff_strips.png
     disp_w, disp_h = compute_scaled_size(new_info.width, new_info.height, max_width=520, max_height=460)
-    frame_indices = [s["frame"] for s in selected]
-    if not frame_indices and metrics:
-        # No visual diff: still render a clean "No Visual Differences" confirmation card with midpoint frame
-        mid_idx = metrics[len(metrics) // 2].frame
-        old_frames = extract_frames_by_indices(old_path, [mid_idx], sample_fps, disp_w, disp_h)
-        new_frames = extract_frames_by_indices(new_path, [mid_idx], sample_fps, disp_w, disp_h)
-        strip_rows = []
-        preview_pair = (old_frames.get(mid_idx), new_frames.get(mid_idx), mid_idx, mid_idx / sample_fps)
-    else:
-        old_frames = extract_frames_by_indices(old_path, frame_indices, sample_fps, disp_w, disp_h)
-        new_frames = extract_frames_by_indices(new_path, frame_indices, sample_fps, disp_w, disp_h)
-        strip_rows = []
-        for item in selected:
-            fidx = item["frame"]
-            if fidx in old_frames and fidx in new_frames:
-                strip_rows.append(
-                    {
-                        **item,
-                        "old_img": old_frames[fidx],
-                        "new_img": new_frames[fidx],
-                    }
-                )
-        preview_pair = None
+    midpoint = metrics[len(metrics) // 2]
+    indices = [item["frame"] for item in selected] or [midpoint.frame]
+    old_frames = extract_frames_by_indices(old_path, indices, timeline_fps, disp_w, disp_h)
+    new_frames = extract_frames_by_indices(new_path, indices, timeline_fps, disp_w, disp_h)
+    strip_rows = [
+        {**item, "old_img": old_frames[item["frame"]], "new_img": new_frames[item["frame"]]}
+        for item in selected
+    ]
+    preview_pair = None if selected else (
+        old_frames[midpoint.frame], new_frames[midpoint.frame], midpoint.frame, midpoint.timestamp_sec
+    )
 
     strips_path = out_path / "diff_strips.png"
     render_diff_strips(
@@ -354,7 +366,9 @@ def run_diff(
         frames_compared=len(metrics),
         changed_frames=changed_frames,
         noise_floor=noise_floor,
-        duration_delta_sec=duration_delta,
+        has_changes=has_changes,
+        sampled=sampled,
+        change_reasons=reasons,
         preview_pair=preview_pair,
     )
 
@@ -376,6 +390,9 @@ def run_diff(
         has_changes=has_changes,
         duration_delta_sec=duration_delta,
         resolution_changed=resolution_changed,
+        sampled=sampled,
+        unmatched_frames=unmatched,
+        metadata_changes=reasons,
         noise_floor=noise_floor,
         area_threshold=threshold,
         segments=segments,

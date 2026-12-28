@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from pathlib import Path
 
@@ -60,7 +61,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--fps",
         type=float,
         default=None,
-        help="Optional CFR sampling rate for comparison (default: auto).",
+        help="Optional common sampling rate. Matching timelines use every frame by default.",
     )
     p_diff.add_argument(
         "--threshold",
@@ -110,7 +111,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--fps",
         type=float,
         default=None,
-        help="Optional scan FPS override (default: auto).",
+        help="Sample checks at this rate, keeping the opening and last frames (default: every frame).",
     )
     p_check.add_argument(
         "--strict",
@@ -170,7 +171,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _cmd_diff(args: argparse.Namespace) -> int:
-    if args.fps is not None and args.fps <= 0:
+    if args.fps is not None and (not math.isfinite(args.fps) or args.fps <= 0):
         raise ValueError("--fps must be a positive number.")
     if not (0.0 <= args.threshold <= 1.0):
         raise ValueError("--threshold must be between 0.0 and 1.0.")
@@ -188,20 +189,26 @@ def _cmd_diff(args: argparse.Namespace) -> int:
         noise_floor=args.noise_floor,
         max_strips=args.max_strips,
     )
+    unit = "samples" if report.sampled else "frames"
     if report.has_changes:
-        print(
-            f"[CHANGED] {report.changed_frames}/{report.frames_compared} frames changed "
-            f"across {len(report.segments)} segment(s)."
-        )
+        if report.changed_frames:
+            print(
+                f"[CHANGED] {report.changed_frames}/{report.frames_compared} {unit} changed "
+                f"across {len(report.segments)} segment(s)."
+            )
+        else:
+            print(f"[CHANGED] {report.frames_compared} matching {unit} in the shared timeline.")
+        for reason in report.metadata_changes:
+            print(f"  - {reason}")
+        prefix = "s" if report.sampled else "f"
         for seg in report.segments[:6]:
             print(
-                f"  - segment #{seg.segment_id}: f{seg.start_frame}..f{seg.end_frame} "
-                f"(peak f{seg.peak_frame}, {seg.peak_changed_pct:.2f}% area, delta {seg.peak_max_diff}/255)"
+                f"  - segment #{seg.segment_id}: {prefix}{seg.start_frame}..{prefix}{seg.end_frame} "
+                f"(peak {prefix}{seg.peak_frame}, {seg.peak_changed_pct:.2f}% area, delta {seg.peak_max_diff}/255)"
             )
     else:
-        print(
-            f"[IDENTICAL] All {report.frames_compared} frames matched within compression noise tolerance."
-        )
+        label = "SAMPLES MATCH" if report.sampled else "IDENTICAL"
+        print(f"[{label}] {report.frames_compared} {unit} matched within configured thresholds.")
     print(f"Artifacts saved to: {Path(args.out).resolve()}")
     if report.has_changes and not args.exit_zero:
         return 1
@@ -209,7 +216,7 @@ def _cmd_diff(args: argparse.Namespace) -> int:
 
 
 def _cmd_check(args: argparse.Namespace) -> int:
-    if args.fps is not None and args.fps <= 0:
+    if args.fps is not None and (not math.isfinite(args.fps) or args.fps <= 0):
         raise ValueError("--fps must be a positive number.")
     preset = load_preset(args.preset) if args.preset else None
     report = run_check(
@@ -224,9 +231,14 @@ def _cmd_check(args: argparse.Namespace) -> int:
         f"[{report.status}] {Path(report.video.path).name} "
         f"({report.fail_count} fail, {report.warn_count} warn, {report.pass_count} pass)"
     )
+    print(f"Coverage: {report.frames_scanned}/{report.video.frame_count} source frames checked.")
+    if report.status == "FAIL" and not report.fail_count:
+        print("Strict mode treats warnings as failures.")
     for f in report.findings:
         if f.severity in ("FAIL", "WARN"):
-            print(f"  [{f.severity}] {f.code}: {f.message}")
+            # Legacy Windows pipes encode the plus-minus glyph as a lone 0xB1.
+            message = f.message.replace("±", "+/-")
+            print(f"  [{f.severity}] {f.code}: {message}")
     print(f"Artifacts saved to: {Path(args.out).resolve()}")
     return 1 if report.status == "FAIL" else 0
 

@@ -47,7 +47,7 @@ def render_compare_strip(
     footer_h = 38
 
     is_vertical = video.height > video.width
-    tile_w = 260 if is_vertical else 310
+    tile_w = 430 if len(frames) == 1 else (260 if is_vertical else 310)
     aspect = video.height / max(1, video.width)
     tile_h = max(140, int(round(tile_w * aspect)))
 
@@ -63,7 +63,7 @@ def render_compare_strip(
 
     avg_overall = round(0.55 * avg_color_sim + 0.45 * avg_struct_sim, 1)
     pill_kind = "info"
-    pill_text = f"SIMILARITY {avg_overall:.0f}% · REVIEW VISUALLY"
+    pill_text = f"SIMILARITY {avg_overall:.1f}% · REVIEW VISUALLY"
 
     subtitle = (
         f"ref: {ref_path.name} ({ref_img.width}x{ref_img.height})  vs  "
@@ -169,7 +169,7 @@ def render_compare_strip(
             draw,
             fx + card_w - card_pad,
             by2 - 6,
-            f"{m.overall_similarity_pct:.0f}%",
+            f"{m.overall_similarity_pct:.1f}%",
             "neutral",
             font=load_font(10, bold=True, mono=True),
             pad_x=7,
@@ -177,7 +177,7 @@ def render_compare_strip(
             right_align=True,
         )
         # Neutral steel-blue informational bar on bottom-left (no pass/fail green bias)
-        bar_w = tile_w - 56
+        bar_w = tile_w - 68
         bar_x = fx + card_pad
         bar_y = by2 - 3
         draw.rounded_rectangle((bar_x, bar_y, bar_x + bar_w, bar_y + 5), radius=2, fill=BORDER_SUBTLE)
@@ -191,7 +191,7 @@ def render_compare_strip(
         canvas_w,
         canvas_h,
         f"cutlint v{__version__}  ·  avg color {avg_color_sim:.1f}%  ·  avg structure {avg_struct_sim:.1f}%",
-        "Inspect visually for typography, framing, and brand color drift",
+        "Review typography, framing and color",
         pad_x=pad_x,
     )
     canvas.save(output_path, format="PNG", optimize=True)

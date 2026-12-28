@@ -27,13 +27,16 @@ def write_diff_manifest(report: DiffReport, path: Path) -> None:
         "tool_version": __version__,
         "command": "diff",
         "generated_at": _iso_now(),
-        "status": "CHANGED" if report.has_changes else "IDENTICAL",
+        "status": "CHANGED" if report.has_changes else ("SAMPLES_MATCH" if report.sampled else "IDENTICAL"),
         "has_changes": report.has_changes,
         "old_video": report.old_video.to_dict(),
         "new_video": report.new_video.to_dict(),
         "comparison": {
             "sample_fps": report.sample_fps,
             "frames_compared": report.frames_compared,
+            "index_basis": "sample" if report.sampled else "source",
+            "unmatched_frames": report.unmatched_frames,
+            "metadata_changes": report.metadata_changes,
             "changed_frames": report.changed_frames,
             "duration_delta_sec": report.duration_delta_sec,
             "resolution_changed": report.resolution_changed,
@@ -50,31 +53,36 @@ def write_diff_manifest(report: DiffReport, path: Path) -> None:
 def write_diff_summary(report: DiffReport, path: Path) -> None:
     old_name = Path(report.old_video.path).name
     new_name = Path(report.new_video.path).name
-    status_label = "VISUAL CHANGES DETECTED" if report.has_changes else "NO VISUAL CHANGES"
+    status_label = "CHANGES DETECTED" if report.has_changes else "NO VISUAL CHANGES"
 
+    unit = "timeline samples" if report.sampled else "source frames"
+    if report.sampled and not report.has_changes:
+        status_label = "SAMPLED FRAMES MATCH"
     lines = [
         f"# cutlint diff — {status_label}",
         "",
         f"- **Before:** `{old_name}` ({report.old_video.width}x{report.old_video.height}, {report.old_video.fps} fps, {report.old_video.duration:.2f}s)",
         f"- **After:** `{new_name}` ({report.new_video.width}x{report.new_video.height}, {report.new_video.fps} fps, {report.new_video.duration:.2f}s)",
-        f"- **Scanned:** {report.frames_compared} frames @ {report.sample_fps} fps (`{report.changed_frames}` changed)",
+        f"- **Scanned:** {report.frames_compared} {unit} @ {report.sample_fps} fps (`{report.changed_frames}` changed)",
     ]
-    if abs(report.duration_delta_sec) > 0.05:
-        lines.append(f"- **Duration delta:** `{report.duration_delta_sec:+.2f}s`")
-    if report.resolution_changed:
-        lines.append("- **Resolution changed:** Yes")
+    lines.extend(f"- {reason}" for reason in report.metadata_changes)
+    if report.sampled:
+        lines.append(f"- Source frames before and after: {report.old_video.frame_count} and {report.new_video.frame_count}")
+        lines.append("- Segment indices refer to the shared sampling timeline.")
 
     lines.extend(["", "## Changed Segments", ""])
     if not report.segments:
-        lines.append("No visual differences exceeded the compression noise floor.")
+        lines.append("No pixel changes exceeded the thresholds in the compared pairs.")
     else:
-        lines.append("| # | Time Range | Frames | Peak Moment | Peak Area Changed | Max Pixel Delta |")
+        label = "Samples" if report.sampled else "Frames"
+        prefix = "s" if report.sampled else "f"
+        lines.append(f"| # | Time Range | {label} | Peak Moment | Peak Area Changed | Max Pixel Delta |")
         lines.append("|---|---|---|---|---|---|")
         for seg in report.segments:
             lines.append(
                 f"| {seg.segment_id} | `{format_timestamp(seg.start_sec)}` -> `{format_timestamp(seg.end_sec)}` "
-                f"| `f{seg.start_frame}..f{seg.end_frame}` ({seg.frame_count}) "
-                f"| `f{seg.peak_frame}` (`{format_timestamp(seg.peak_sec)}`) "
+                f"| `{prefix}{seg.start_frame}..{prefix}{seg.end_frame}` ({seg.frame_count}) "
+                f"| `{prefix}{seg.peak_frame}` (`{format_timestamp(seg.peak_sec)}`) "
                 f"| {seg.peak_changed_pct:.2f}% | {seg.peak_max_diff}/255 |"
             )
 
@@ -109,6 +117,9 @@ def write_check_manifest(report: CheckReport, path: Path) -> None:
         "scan": {
             "sample_fps": report.sample_fps,
             "frames_scanned": report.frames_scanned,
+            "coverage": "full" if report.frames_scanned == report.video.frame_count else "sampled",
+            "index_basis": "source",
+            "sampled_indices": report.scanned_indices if report.frames_scanned < report.video.frame_count else None,
         },
         "audio_loudness": report.loudness.to_dict() if report.loudness else None,
         "findings": [f.to_dict() for f in report.findings],
@@ -128,8 +139,11 @@ def write_check_summary(report: CheckReport, path: Path) -> None:
         f"- **File:** `{name}`",
         f"- **Preset:** `{preset_txt}`",
         f"- **Video:** {v.width}x{v.height} ({v.aspect_label}) @ {v.fps} fps, {v.duration:.2f}s, `{v.codec}` / `{v.pix_fmt}`",
+        f"- **Coverage:** {report.frames_scanned}/{v.frame_count} source frames checked",
         f"- **Summary:** **{report.fail_count} FAIL** · **{report.warn_count} WARN** · **{report.pass_count} PASS**",
     ]
+    if report.status == "FAIL" and not report.fail_count:
+        lines.append("- Strict mode treats warnings as failures.")
     if report.loudness is not None:
         i_val = f"{report.loudness.integrated_lufs:.1f} LUFS" if report.loudness.integrated_lufs is not None else "N/A"
         tp_val = f"{report.loudness.true_peak_dbtp:+.2f} dBTP" if report.loudness.true_peak_dbtp is not None else "N/A"

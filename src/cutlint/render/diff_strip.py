@@ -129,7 +129,9 @@ def render_diff_strips(
     frames_compared: int,
     changed_frames: int,
     noise_floor: int,
-    duration_delta_sec: float,
+    has_changes: bool,
+    sampled: bool,
+    change_reasons: list[str],
     preview_pair: tuple[Image.Image | None, Image.Image | None, int, float] | None = None,
 ) -> None:
     """Render `diff_strips.png` showing changed moments as Before | After | Amplified Change Heatmap."""
@@ -176,21 +178,20 @@ def render_diff_strips(
     canvas = Image.new("RGB", (canvas_w, canvas_h), BG)
     draw = ImageDraw.Draw(canvas)
 
-    has_changes = len(rows) > 0 or abs(duration_delta_sec) > (1.5 / max(sample_fps, 1.0))
-    if len(rows) > 0:
-        pill_text = f"{len(rows)} MOMENT{'S' if len(rows) != 1 else ''} CHANGED"
-        pill_kind = "warn"
+    unit = "samples" if sampled else "frames"
+    if change_reasons:
+        pill_text = "VIDEO CHANGED"
     elif has_changes:
-        pill_text = "DURATION CHANGED"
-        pill_kind = "warn"
+        pill_text = f"{len(rows)} MOMENT{'S' if len(rows) != 1 else ''} CHANGED"
     else:
-        pill_text = "NO VISUAL DIFF"
-        pill_kind = "pass"
+        pill_text = "SAMPLES MATCH" if sampled else "NO VISUAL DIFF"
+    pill_kind = "warn" if has_changes else "pass"
 
-    subtitle = (
-        f"{old_name}  ->  {new_name}  |  {new_info.width}x{new_info.height}  |  "
-        f"{frames_compared} frames @ {sample_fps:.2f} fps ({changed_frames} changed)"
-    )
+    coverage = f"{frames_compared} {unit} @ {sample_fps:g} fps ({changed_frames} changed)"
+    detail = f"{old_name}  ->  {new_name}  |  {new_info.width}x{new_info.height}"
+    if rows and change_reasons:
+        detail = " / ".join(change_reasons)
+    subtitle = f"{coverage}  |  {detail}"
     draw_header(
         draw,
         canvas_w,
@@ -204,14 +205,15 @@ def render_diff_strips(
 
     y = header_h + top_gap
 
+    index_label = "sample" if sampled else "frame"
     if not rows:
-        # Clean confirmation banner when videos are visually identical within tolerance
+        # Matching overlap can still have a format or duration change.
         banner_h = 46
         draw.rounded_rectangle(
             (pad_x, y, canvas_w - pad_x, y + banner_h),
             radius=8,
-            fill=(17, 42, 27),
-            outline=(46, 160, 67),
+            fill=(51, 39, 15) if has_changes else (17, 42, 27),
+            outline=(210, 153, 34) if has_changes else (46, 160, 67),
             width=1,
         )
         msg_font = load_font(14, bold=True)
@@ -219,9 +221,9 @@ def render_diff_strips(
             draw,
             pad_x + 16,
             y + banner_h // 2,
-            f"All {frames_compared} frames matched within H.264 noise floor (delta <= {noise_floor}/255).",
+            " / ".join(change_reasons) or f"{frames_compared} {unit} matched within the configured thresholds.",
             msg_font,
-            (126, 231, 135),
+            (255, 210, 105) if has_changes else (126, 231, 135),
         )
         y += banner_h + 16
 
@@ -243,7 +245,7 @@ def render_diff_strips(
                 draw,
                 pad_x + card_pad,
                 y + card_header_h // 2,
-                f"MIDPOINT SANITY CHECK  ·  {format_timestamp(mid_ts)}  ·  f{mid_f:04d}",
+                f"MIDPOINT SANITY CHECK  ·  {format_timestamp(mid_ts)}  ·  {index_label} {mid_f:04d}",
                 mf,
                 TEXT_MUTED,
             )
@@ -251,8 +253,8 @@ def render_diff_strips(
                 draw,
                 pad_x + card_w - card_pad,
                 y + card_header_h // 2,
-                "IDENTICAL",
-                "pass",
+                "SHARED TIMELINE",
+                "neutral",
                 right_align=True,
             )
             img_y = y + card_header_h + 12
@@ -312,11 +314,13 @@ def render_diff_strips(
             pw, _ = draw_pill(draw, lx, cy, f"CHANGE #{row_num}", "fail" if row["changed_pct"] >= 5.0 else "warn")
             lx += pw + 12
 
-            ts_txt = f"{row['timestamp_tc']}   frame {row['frame']}"
+            ts_txt = f"{row['timestamp_tc']}   {index_label} {row['frame']}"
             tw = draw_text_centered_y(draw, lx, cy, ts_txt, idx_font, TEXT)
             lx += tw + 14
 
             range_txt = f"segment {row['range_label']}"
+            if sampled:
+                range_txt = range_txt.replace("f", "s")
             draw_text_centered_y(draw, lx, cy, range_txt, meta_font, TEXT_MUTED)
 
             # Right side metrics

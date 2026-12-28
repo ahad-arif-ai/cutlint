@@ -12,9 +12,10 @@ from cutlint.compare import run_compare
 
 def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, "-m", "cutlint", *args],
+        # A parent started with -X utf8 does not pass that flag to child Python.
+        [sys.executable, "-X", "utf8", "-m", "cutlint", *args],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
     )
 
 

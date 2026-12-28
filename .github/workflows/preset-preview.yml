@@ -55,7 +55,7 @@ jobs:
               out_png = Path("preset-previews") / f"{preset.name}-preview.png"
               render_preset_preview(preset, out_png)
               res = f"{preset.video.recommended_resolution[0]}x{preset.video.recommended_resolution[1]}" if preset.video.recommended_resolution else "-"
-              fps = f"{preset.video.fps:.0f} CFR" if preset.video.fps else f"{int(preset.video.min_fps or 24)}-{int(preset.video.max_fps or 60)}"
+              fps = f"{preset.video.fps:g} CFR" if preset.video.fps else f"{int(preset.video.min_fps or 24)}-{int(preset.video.max_fps or 60)}"
               lufs = f"{preset.audio.target_lufs:.1f} ± {preset.audio.lufs_tolerance:.1f} LUFS ({preset.audio.max_true_peak_dbtp:+.1f} dBTP)"
               rows.append(
                   f"| `{preset.name}` | {preset.video.aspect_ratio or '-'} | `{res}` | `{fps}` | `{lufs}` | {len(preset.zones)} | `{out_png.name}` |"

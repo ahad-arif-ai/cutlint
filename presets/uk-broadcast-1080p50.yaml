@@ -5,6 +5,7 @@ version: 1
 
 video:
   aspect_ratio: "16:9"
+  require_resolution: true
   recommended_resolution: [1920, 1080]
   fps: 50.0
   min_fps: 50.0
@@ -14,6 +15,7 @@ video:
 
 audio:
   required: true
+  fail_on_deviation: true
   target_lufs: -23.0
   lufs_tolerance: 1.0
   max_true_peak_dbtp: -1.0
@@ -22,6 +24,7 @@ qa:
   max_freeze_seconds: 2.5
   opening_black_frames: 4
 
+# https://tech.ebu.ch/docs/r/r095.pdf (page 4, note 5)
 # EBU R95 safe areas (normalized 0.0-1.0, origin top-left)
 zones:
   - id: action_safe
@@ -36,12 +39,12 @@ zones:
     check_outside: false
 
   - id: title_safe
-    label: "EBU R95 Graphics / Title Safe (10% H, 5% V)"
+    label: "EBU R95 Graphics / Title Safe (5% Margin)"
     short_label: "TITLE SAFE"
     kind: guide
-    x: 0.100
+    x: 0.050
     y: 0.050
-    w: 0.800
+    w: 0.900
     h: 0.900
     color: "#D29922"
     check_outside: true

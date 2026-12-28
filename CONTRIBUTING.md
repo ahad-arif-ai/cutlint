@@ -17,6 +17,7 @@ version: 1
 video:
   aspect_ratio: "9:16"               # e.g. "9:16", "16:9", "1:1", "4:5"
   recommended_resolution: [1080, 1920]
+  require_resolution: false          # true makes a size mismatch fail
   fps: null                          # Exact CFR fps (e.g. 50.0 for broadcast) or null
   min_fps: 24
   max_fps: 60
@@ -25,6 +26,7 @@ video:
 
 audio:
   required: true
+  fail_on_deviation: false           # true fails any loudness or peak violation
   target_lufs: -14.0
   lufs_tolerance: 3.0
   max_true_peak_dbtp: -1.0

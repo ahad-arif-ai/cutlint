@@ -226,6 +226,7 @@ def render_safe_zones_sheet(
     preset: Preset,
     frames: list[dict[str, Any]],
     bleed_results: list[Any],
+    frames_checked: int,
 ) -> None:
     """Render `safe_zones.png` showing 4 key frames with preset overlays + clean zone audit legend."""
     pad_x = 28
@@ -245,7 +246,7 @@ def render_safe_zones_sheet(
 
     card_w = tile_w + card_pad * 2
     card_h = tile_h + card_pad + caption_h
-    canvas_w = pad_x * 2 + cols * card_w + (cols - 1) * gap
+    canvas_w = max(1040, pad_x * 2 + cols * card_w + (cols - 1) * gap)
 
     # Legend table height
     legend_row_h = 32
@@ -275,12 +276,12 @@ def render_safe_zones_sheet(
     pill_text = (
         f"{total_bleed_zones} ZONE{'S' if total_bleed_zones != 1 else ''} BLEEDING"
         if total_bleed_zones
-        else "ALL ZONES CLEAR"
+        else "NO BLEED DETECTED" if frames_checked else "VISUAL GUIDES"
     )
     pill_kind = "warn" if total_bleed_zones else "pass"
 
     subtitle = (
-        f"{Path(video.path).name}  |  preset: {preset.name} ({preset.title})  |  "
+        f"{frames_checked}/{video.frame_count} frames checked  |  {Path(video.path).name}  |  preset: {preset.name} ({preset.title})  |  "
         f"{video.width}x{video.height} ({video.aspect_label})"
     )
     draw_header(
@@ -538,13 +539,13 @@ def render_preset_preview(preset: Preset, output_path: Path) -> None:
     py += 18
 
     fps_str = (
-        f"{preset.video.fps:.0f} fps exact CFR"
+        f"{preset.video.fps:g} fps exact CFR"
         if preset.video.fps is not None
         else f"{int(preset.video.min_fps or 24)}-{int(preset.video.max_fps or 60)} fps CFR"
     )
     specs = [
         ("Aspect Ratio", ar_lbl),
-        ("Resolution", f"{rec[0]} x {rec[1]}"),
+        ("Required size" if preset.video.require_resolution else "Suggested size", f"{rec[0]} x {rec[1]}"),
         ("Frame Rate", fps_str),
         ("Pixel Format", ", ".join(preset.video.pixel_formats)),
         ("Audio Loudness", f"{preset.audio.target_lufs:.1f} ± {preset.audio.lufs_tolerance:.1f} LUFS"),

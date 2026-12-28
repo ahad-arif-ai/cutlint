@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import re
 from dataclasses import asdict, dataclass, field
 from importlib import resources
 from pathlib import Path
@@ -48,6 +50,7 @@ class VideoSpec:
     max_fps: float | None = None
     pixel_formats: list[str] = field(default_factory=lambda: ["yuv420p"])
     color_range: str | None = None
+    require_resolution: bool = False
 
     def expected_aspect_float(self) -> float | None:
         if not self.aspect_ratio or ":" not in self.aspect_ratio:
@@ -65,6 +68,7 @@ class AudioSpec:
     target_lufs: float = -14.0
     lufs_tolerance: float = 3.0
     max_true_peak_dbtp: float = -1.0
+    fail_on_deviation: bool = False
 
 
 @dataclass(slots=True)
@@ -102,11 +106,37 @@ class Preset:
 def _validate_unit(name: str, value: Any, allow_zero: bool = True) -> float:
     try:
         v = float(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise PresetError(f"Zone field '{name}' must be a number between 0.0 and 1.0.") from exc
-    if v < 0.0 or v > 1.0 or (not allow_zero and v <= 0.0):
+    if not math.isfinite(v) or v < 0.0 or v > 1.0 or (not allow_zero and v <= 0.0):
         raise PresetError(f"Zone field '{name}'={v} is out of valid range (0.0 to 1.0).")
     return v
+
+
+def _number(value: Any, key: str) -> float:
+    try:
+        if isinstance(value, bool):
+            raise ValueError
+        result = float(value)
+        if not math.isfinite(result):
+            raise ValueError
+        return result
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise PresetError(f"'{key}' must be a finite number.") from exc
+
+
+def _integer(value: Any, key: str, minimum: int = 1) -> int:
+    result = _number(value, key)
+    if not result.is_integer() or result < minimum:
+        raise PresetError(f"'{key}' must be an integer >= {minimum}.")
+    return int(result)
+
+
+def _flag(section: dict, key: str, default: bool = False) -> bool:
+    value = section.get(key, default)
+    if not isinstance(value, bool):
+        raise PresetError(f"'{key}' must be true or false.")
+    return value
 
 
 def parse_preset_dict(data: dict[str, Any], source_path: str | None = None) -> Preset:
@@ -117,46 +147,81 @@ def parse_preset_dict(data: dict[str, Any], source_path: str | None = None) -> P
     name = str(data.get("name") or "").strip()
     if not name:
         raise PresetError("Preset YAML is missing required field 'name'.")
+    if not isinstance(data.get("name"), str) or any(c in name for c in ("/", "\\", ":", "\x00")):
+        raise PresetError("Preset name must be a plain name without a path.")
 
     title = str(data.get("title") or name)
     description = str(data.get("description") or "")
-    version = int(data.get("version") or 1)
+    version = _integer(data.get("version", 1), "version")
+    for key in ("video", "audio", "qa"):
+        if key in data and not isinstance(data[key], dict):
+            raise PresetError(f"Preset section '{key}' must be a mapping.")
+    if not isinstance(data.get("zones", []), list):
+        raise PresetError("Preset 'zones' must be a list.")
 
-    v_raw = data.get("video") or {}
-    rec_res_raw = v_raw.get("recommended_resolution")
+    v_raw = data.get("video", {})
+    rec = v_raw.get("recommended_resolution")
     rec_res = None
-    if isinstance(rec_res_raw, (list, tuple)) and len(rec_res_raw) == 2:
-        rec_res = (int(rec_res_raw[0]), int(rec_res_raw[1]))
+    if rec is not None:
+        if not isinstance(rec, (list, tuple)) or len(rec) != 2:
+            raise PresetError("recommended_resolution must be [width, height].")
+        rec_res = (_integer(rec[0], "width"), _integer(rec[1], "height"))
+    require_resolution = _flag(v_raw, "require_resolution")
+    if require_resolution and rec_res is None:
+        raise PresetError("require_resolution needs a recommended_resolution.")
+    formats = v_raw.get("pixel_formats", ["yuv420p"])
+    if not isinstance(formats, list) or not all(isinstance(fmt, str) for fmt in formats):
+        raise PresetError("pixel_formats must be a list of format names.")
+
+    def rate(key: str) -> float | None:
+        if v_raw.get(key) is None:
+            return None
+        value = _number(v_raw[key], key)
+        if value <= 0:
+            raise PresetError(f"'{key}' must be positive.")
+        return value
 
     video = VideoSpec(
         aspect_ratio=v_raw.get("aspect_ratio"),
         recommended_resolution=rec_res,
-        fps=float(v_raw["fps"]) if v_raw.get("fps") is not None else None,
-        min_fps=float(v_raw["min_fps"]) if v_raw.get("min_fps") is not None else None,
-        max_fps=float(v_raw["max_fps"]) if v_raw.get("max_fps") is not None else None,
-        pixel_formats=[str(x) for x in (v_raw.get("pixel_formats") or ["yuv420p"])],
+        require_resolution=require_resolution,
+        fps=rate("fps"),
+        min_fps=rate("min_fps"),
+        max_fps=rate("max_fps"),
+        pixel_formats=formats,
         color_range=v_raw.get("color_range"),
     )
+    if video.aspect_ratio is not None:
+        if not isinstance(video.aspect_ratio, str) or not re.fullmatch(r"[1-9]\d*:[1-9]\d*", video.aspect_ratio):
+            raise PresetError("aspect_ratio must be a quoted ratio such as '16:9'.")
+    if video.min_fps and video.max_fps and video.min_fps > video.max_fps:
+        raise PresetError("min_fps cannot exceed max_fps.")
 
-    a_raw = data.get("audio") or {}
+    a_raw = data.get("audio", {})
     audio = AudioSpec(
-        required=bool(a_raw.get("required", True)),
-        target_lufs=float(a_raw.get("target_lufs", -14.0)),
-        lufs_tolerance=float(a_raw.get("lufs_tolerance", 3.0)),
-        max_true_peak_dbtp=float(a_raw.get("max_true_peak_dbtp", -1.0)),
+        required=_flag(a_raw, "required", True),
+        fail_on_deviation=_flag(a_raw, "fail_on_deviation"),
+        target_lufs=_number(a_raw.get("target_lufs", -14.0), "target_lufs"),
+        lufs_tolerance=_number(a_raw.get("lufs_tolerance", 3.0), "lufs_tolerance"),
+        max_true_peak_dbtp=_number(a_raw.get("max_true_peak_dbtp", -1.0), "max_true_peak_dbtp"),
     )
-
-    q_raw = data.get("qa") or {}
+    if audio.lufs_tolerance < 0:
+        raise PresetError("lufs_tolerance cannot be negative.")
+    q_raw = data.get("qa", {})
     qa = QASpec(
-        max_freeze_seconds=float(q_raw.get("max_freeze_seconds", 2.0)),
-        opening_black_frames=int(q_raw.get("opening_black_frames", 4)),
+        max_freeze_seconds=_number(q_raw.get("max_freeze_seconds", 2.0), "max_freeze_seconds"),
+        opening_black_frames=_integer(q_raw.get("opening_black_frames", 4), "opening_black_frames", 0),
     )
+    if qa.max_freeze_seconds <= 0:
+        raise PresetError("max_freeze_seconds must be positive.")
 
     zones: list[ZoneSpec] = []
     for idx, z_raw in enumerate(data.get("zones") or []):
         if not isinstance(z_raw, dict):
             raise PresetError(f"Zone #{idx + 1} in preset '{name}' must be a mapping.")
         zid = str(z_raw.get("id") or f"zone_{idx + 1}")
+        if any(z.id == zid for z in zones):
+            raise PresetError(f"Duplicate zone id: {zid}")
         label = str(z_raw.get("label") or zid)
         short_label = str(z_raw.get("short_label") or label[:12].upper())
         kind = str(z_raw.get("kind") or "danger").lower()
@@ -168,7 +233,7 @@ def parse_preset_dict(data: dict[str, Any], source_path: str | None = None) -> P
         y = _validate_unit("y", z_raw.get("y", 0.0))
         w = _validate_unit("w", z_raw.get("w", 0.0), allow_zero=False)
         h = _validate_unit("h", z_raw.get("h", 0.0), allow_zero=False)
-        if x + w > 1.005 or y + h > 1.005:
+        if x + w > 1 + 1e-9 or y + h > 1 + 1e-9:
             raise PresetError(
                 f"Zone '{zid}' in preset '{name}' exceeds 1.0 bounds (x+w={x+w:.3f}, y+h={y+h:.3f})."
             )
@@ -183,7 +248,7 @@ def parse_preset_dict(data: dict[str, Any], source_path: str | None = None) -> P
                 w=min(w, 1.0 - x),
                 h=min(h, 1.0 - y),
                 color=str(z_raw.get("color") or ("#F85149" if kind == "danger" else "#58A6FF")),
-                check_outside=bool(z_raw.get("check_outside", False)),
+                check_outside=_flag(z_raw, "check_outside"),
             )
         )
 

@@ -63,13 +63,16 @@ def _color_histogram_similarity(img_a: Image.Image, img_b: Image.Image) -> float
 
 def _structure_similarity(img_a: Image.Image, img_b: Image.Image) -> float:
     """Compute blurred luminance + color structural similarity (0.0 - 100.0)."""
-    a = ImageOps.fit(img_a.convert("RGB"), (160, 160), method=Image.Resampling.BILINEAR)
-    b = ImageOps.fit(img_b.convert("RGB"), (160, 160), method=Image.Resampling.BILINEAR)
+    # Preserve both edges and aspect ratio, just like the visual reference strip.
+    scale = 192 / max(img_b.size)
+    size = tuple(max(1, round(v * scale)) for v in img_b.size)
+    a = ImageOps.pad(img_a.convert("RGB"), size, method=Image.Resampling.BILINEAR)
+    b = ImageOps.pad(img_b.convert("RGB"), size, method=Image.Resampling.BILINEAR)
     a = a.filter(ImageFilter.GaussianBlur(radius=1.5))
     b = b.filter(ImageFilter.GaussianBlur(radius=1.5))
     diff = ImageChops.difference(a, b).convert("L")
     hist = diff.histogram()
-    mean_diff = sum(i * c for i, c in enumerate(hist)) / (160 * 160)
+    mean_diff = sum(i * c for i, c in enumerate(hist)) / (size[0] * size[1])
     score = max(0.0, 1.0 - (mean_diff / 128.0)) * 100.0
     return round(score, 1)
 
@@ -92,8 +95,7 @@ def run_compare(
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
-    sample_fps = min(round(video.fps or 30.0, 3), 30.0)
-    est_frames = max(1, int(round(video.duration * sample_fps)))
+    frame_count = video.frame_count
     count = max(1, min(count, 6))
 
     # Pick key moments at 12%, 37%, 63%, 88% (avoiding dead frame-0 fade-in)
@@ -102,24 +104,22 @@ def run_compare(
     else:
         fracs = [0.12 + i * (0.76 / (count - 1)) for i in range(count)]
 
-    indices = sorted(set(min(est_frames - 1, max(0, int(round(f * (est_frames - 1))))) for f in fracs))
+    indices = sorted(set(min(frame_count - 1, max(0, int(round(f * (frame_count - 1))))) for f in fracs))
 
     is_vertical = video.height > video.width
     disp_w, disp_h = compute_scaled_size(
         video.width, video.height, max_width=460 if not is_vertical else 340, max_height=600
     )
-    extracted = extract_frames_by_indices(video_path, indices, sample_fps, disp_w, disp_h)
+    extracted = extract_frames_by_indices(video_path, indices, None, disp_w, disp_h)
 
     frame_metrics: list[CompareFrameMetric] = []
     strip_frames: list[dict] = []
     for fidx in indices:
-        img = extracted.get(fidx)
-        if img is None:
-            continue
+        img = extracted[fidx]
         c_sim = _color_histogram_similarity(ref_img, img)
         s_sim = _structure_similarity(ref_img, img)
         overall = round(0.55 * c_sim + 0.45 * s_sim, 1)
-        ts = round(fidx / sample_fps, 4)
+        ts = round(video.timestamps[fidx], 6)
         tc = format_timestamp(ts)
         m = CompareFrameMetric(
             frame=fidx,
